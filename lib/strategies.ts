@@ -425,39 +425,41 @@ export const OP_WORDS: Record<Op, string> = { "<": "< less than", "<=": "≤ les
 export const TEST_WORDS: Record<LastTest, string> = { gt: "> greater than", gte: "≥ greater than or equal to", lt: "< less than", lte: "≤ less than or equal to", eq: "= equal to", neq: "≠ not equal to", even: "even", odd: "odd", between: "between", outside: "outside" };
 export const STAT_WORDS: Record<LastStat, string> = { sum: "The sum", avg: "The average", max: "The highest", min: "The lowest", range: "The spread (highest minus lowest)", even: "The number of even digits", odd: "The number of odd digits" };
 const PATTERN_WORDS: Record<Pattern, string> = { same: "the same digit", rising: "going up each time", falling: "going down each time", "up-or-level": "never going down", "down-or-level": "never going up", alternating: "swapping even and odd each time", "all-different": "all different" };
+const OP_SENT: Record<Op, string> = { "<": "less than", "<=": "less than or equal to", ">": "greater than", ">=": "greater than or equal to", "==": "equal to", "!=": "not equal to" };
+const TEST_SENT: Record<LastTest, string> = { gt: "greater than", gte: "greater than or equal to", lt: "less than", lte: "less than or equal to", eq: "equal to", neq: "not equal to", even: "even", odd: "odd", between: "between", outside: "outside" };
 const SIDE_WORDS = { over: "Over", under: "Under", even: "Even", odd: "Odd", match: "Matches", differ: "Differs" } as const;
 
 export function condLabel(c: Cond): string {
   switch (c.t) {
-    case "digitPct": return `Digit ${c.digit} ${OP_WORDS[c.op]} ${c.value}%`;
+    case "digitPct": return `Digit ${c.digit} ${OP_SENT[c.op]} ${c.value}%`;
     case "greenIn": return c.lo === c.hi ? `Green circle on ${c.lo}` : `Green circle on ${c.lo} to ${c.hi}`;
     case "redIn": return c.lo === c.hi ? `Red circle on ${c.lo}` : `Red circle on ${c.lo} to ${c.hi}`;
-    case "greenPct": return `Green circle ${OP_WORDS[c.op]} ${c.value}%`;
-    case "redPct": return `Red circle ${OP_WORDS[c.op]} ${c.value}%`;
-    case "greenGap": return `Green beats digit ${c.vs} by ${OP_WORDS[c.op]} ${c.value} points`;
-    case "share": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share ${OP_WORDS[c.op]} ${c.value}%`;
+    case "greenPct": return `Green circle ${OP_SENT[c.op]} ${c.value}%`;
+    case "redPct": return `Red circle ${OP_SENT[c.op]} ${c.value}%`;
+    case "greenGap": return `Green beats digit ${c.vs} by ${OP_SENT[c.op]} ${c.value} points`;
+    case "share": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share ${OP_SENT[c.op]} ${c.value}%`;
     case "last": {
-      const what = c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_WORDS[c.test]} ${c.a} and ${c.b}` : `${TEST_WORDS[c.test]} ${c.a}`;
+      const what = c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_SENT[c.test]} ${c.a} and ${c.b}` : `${TEST_SENT[c.test]} ${c.a}`;
       return `Last ${c.k} digit${c.k > 1 ? "s" : ""} all ${what}`;
     }
     case "strongSide": return `More ${c.side} digits over 10% than ${c.side === "even" ? "odd" : "even"}`;
-    case "sideGap": return `${c.side === "even" ? "Even" : "Odd"} ahead of ${c.side === "even" ? "odd" : "even"} by ${OP_WORDS[c.op]} ${c.value} points`;
+    case "sideGap": return `${c.side === "even" ? "Even" : "Odd"} ahead of ${c.side === "even" ? "odd" : "even"} by ${OP_SENT[c.op]} ${c.value} points`;
     case "trend": return `Price ${c.dir === "up" ? "rose" : "fell"} on each of the last ${c.k} ticks`;
-    case "greenDigit": return `Green circle is ${OP_WORDS[c.op]} digit ${c.digit}`;
-    case "redDigit": return `Red circle is ${OP_WORDS[c.op]} digit ${c.digit}`;
-    case "spread": return `Green minus red is ${OP_WORDS[c.op]} ${c.value} points`;
-    case "digitVs": return `Digit ${c.a} minus digit ${c.b} is ${OP_WORDS[c.op]} ${c.value} points`;
-    case "digitRank": return `Digit ${c.digit} ranks ${OP_WORDS[c.op]} number ${c.rank} (1 is the green circle)`;
+    case "greenDigit": return `Green circle is ${OP_SENT[c.op]} digit ${c.digit}`;
+    case "redDigit": return `Red circle is ${OP_SENT[c.op]} digit ${c.digit}`;
+    case "spread": return `Green minus red is ${OP_SENT[c.op]} ${c.value} points`;
+    case "digitVs": return `Digit ${c.a} minus digit ${c.b} is ${OP_SENT[c.op]} ${c.value} points`;
+    case "digitRank": return `Digit ${c.digit} ranks ${OP_SENT[c.op]} number ${c.rank} (1 is the green circle)`;
     case "pattern": return `Last ${c.k} digits: ${PATTERN_WORDS[c.pattern]}`;
-    case "lastIs": return c.back === 0 ? `The latest digit is ${OP_WORDS[c.op]} ${c.digit}` : `The digit ${c.back} tick${c.back > 1 ? "s" : ""} ago is ${OP_WORDS[c.op]} ${c.digit}`;
-    case "since": return `Digit ${c.digit} last came ${OP_WORDS[c.op]} ${c.value} ticks ago`;
-    case "count": return `Digit ${c.digit} came ${OP_WORDS[c.op]} ${c.value} times in the last ${c.window} ticks`;
-    case "recent": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share in the last ${c.window} ticks is ${OP_WORDS[c.op]} ${c.value}%`;
-    case "priceChange": return `Price moved ${OP_WORDS[c.op]} ${c.value} over the last ${c.k} ticks`;
+    case "lastIs": return c.back === 0 ? `The latest digit is ${OP_SENT[c.op]} ${c.digit}` : `The digit ${c.back} tick${c.back > 1 ? "s" : ""} ago is ${OP_SENT[c.op]} ${c.digit}`;
+    case "since": return `Digit ${c.digit} last came ${OP_SENT[c.op]} ${c.value} ticks ago`;
+    case "count": return `Digit ${c.digit} came ${OP_SENT[c.op]} ${c.value} times in the last ${c.window} ticks`;
+    case "recent": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share in the last ${c.window} ticks is ${OP_SENT[c.op]} ${c.value}%`;
+    case "priceChange": return `Price moved ${OP_SENT[c.op]} ${c.value} over the last ${c.k} ticks`;
     case "priceAvg": return `Price is ${c.dir} its average of the last ${c.k} ticks`;
-    case "lastStat": return `${STAT_WORDS[c.stat]} of the last ${c.k} digits is ${OP_WORDS[c.op]} ${c.value}`;
-    case "lastCount": return `How many of the last ${c.k} digits are ${c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_WORDS[c.test]} ${c.a} and ${c.b}` : `${TEST_WORDS[c.test]} ${c.a}`}: ${OP_WORDS[c.op]} ${c.n}`;
-    case "lastCompare": return `Digit ${c.x === 0 ? "now" : `${c.x} tick${c.x > 1 ? "s" : ""} ago`} is ${OP_WORDS[c.op]} digit ${c.y === 0 ? "now" : `${c.y} tick${c.y > 1 ? "s" : ""} ago`}`;
+    case "lastStat": return `${STAT_WORDS[c.stat]} of the last ${c.k} digits is ${OP_SENT[c.op]} ${c.value}`;
+    case "lastCount": return `How many of the last ${c.k} digits are ${c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_SENT[c.test]} ${c.a} and ${c.b}` : `${TEST_SENT[c.test]} ${c.a}`}: ${OP_SENT[c.op]} ${c.n}`;
+    case "lastCompare": return `Digit ${c.x === 0 ? "now" : `${c.x} tick${c.x > 1 ? "s" : ""} ago`} is ${OP_SENT[c.op]} digit ${c.y === 0 ? "now" : `${c.y} tick${c.y > 1 ? "s" : ""} ago`}`;
   }
 }
 
