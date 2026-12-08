@@ -34,7 +34,8 @@ export type Lane = {
   chainIdx: number; // -1 = the main strategy; otherwise which recovery strategy it is trading
   chainBase: number; // the profit to win back before returning to the main strategy
   burst: number; // trades done in the current burst
-  rest: number; // ticks of rest left after a burst
+  rest: number; // ticks of rest left after a burst or (chase) a loss
+  drought: number; // hunter: ticks since the signal was last on
 };
 
 export type Feed = { digits: number[]; quotes: number[] };
@@ -548,6 +549,8 @@ export class Engine {
     if (rule.panicPct && this.startBalance > 0 && (this.s.account?.balance ?? this.startBalance) <= this.startBalance * (1 - rule.panicPct / 100)) {
       return this.stopBot(`Panic stop: the balance fell ${rule.panicPct}% below where it started.`, true);
     }
+    // Chase: a market that just lost rests for a while.
+    if ((rule.style ?? "flow") === "chase" && profit <= 0) this.patchLane(lane.symbol, { rest: Math.max(1, rule.chaseRest ?? 20) });
     // Hit and run: once this market's run is in profit, get out and wait for the next entry.
     if ((rule.style ?? "flow") === "hitrun" && lane.armed && session.pnl > lane.cycleStart) {
       this.patchLane(lane.symbol, { armed: false, recovering: false, watch: newWatch(), sig: true });
@@ -663,7 +666,7 @@ export class Engine {
     const lanes: Lane[] = symbols.map((symbol) => ({
       symbol, name: this.nameOf(symbol), armed: false, recovering: false, inFlight: false,
       watch: newWatch(), session: newSession(run), stopped: null, lastActed: 0, ok: false, met: 0, of: 1,
-      sig: false, cycleStart: 0, since: 9999, chainIdx: -1, chainBase: 0, burst: 0, rest: 0,
+      sig: false, cycleStart: 0, since: 9999, chainIdx: -1, chainBase: 0, burst: 0, rest: 0, drought: 0,
     }));
     this.peak = 0;
     this.startBalance = this.s.account.balance;
@@ -755,7 +758,7 @@ export class Engine {
     this.noteChanges(symbol, ev.checks);
     const rule = this.s.runRisk ?? this.s.risk;
     const style = rule.style ?? "flow";
-    const seen = { ok: ev.ready, met: ev.met, of: ev.of, since: lane.inFlight ? 0 : lane.since + 1, rest: Math.max(0, lane.rest - 1) };
+    const seen = { ok: ev.ready, met: ev.met, of: ev.of, since: lane.inFlight ? 0 : lane.since + 1, rest: Math.max(0, lane.rest - 1), drought: ev.ready ? lane.drought : lane.drought + 1 };
     if (lane.inFlight || lane.lastActed === epoch) return this.patchLane(symbol, seen);
     // Outside the trading hours, or paused: watch, but place nothing new.
     if (this.s.paused || !inHours(rule.windowFrom, rule.windowTo, nowNairobi())) return this.patchLane(symbol, seen);
@@ -765,14 +768,15 @@ export class Engine {
     const gap = style === "pulse" ? Math.max(rule.cooldown ?? 0, (rule.pulseEvery ?? 5) - 1) : (rule.cooldown ?? 0);
     const hourAgo = Date.now() - 3_600_000;
     const hourFull = (rule.perHour ?? 0) > 0 && this.s.trades.filter((t) => t.by === "bot" && t.at > hourAgo).length >= (rule.perHour ?? 0);
-    const waited = seen.since > gap && !hourFull && !(style === "burst" && lane.rest > 0); // N ticks of rest means the (N+1)th tick may trade
+    const waited = seen.since > gap && !hourFull && !((style === "burst" || style === "chase") && lane.rest > 0); // N ticks of rest means the (N+1)th tick may trade
 
     // Sniper and watch: act once each time the signal shows up, not on every tick.
-    if (style === "sniper" || style === "watch") {
+    if (style === "sniper" || style === "watch" || style === "hunter") {
       const sig = decide(st, ev, lane.watch, feed.digits, false, false);
-      const edge = sig.fire && !lane.sig;
+      // The hunter only strikes when the signal returns after a long drought.
+      const edge = sig.fire && !lane.sig && (style !== "hunter" || lane.drought >= (rule.huntWait ?? 30));
       const owed = recovering && waited; // a run of losses is finished first, like in flow
-      this.patchLane(symbol, { ...seen, watch: sig.watch, armed: false, recovering, sig: sig.fire });
+      this.patchLane(symbol, { ...seen, watch: sig.watch, armed: false, recovering, sig: sig.fire, ...(sig.fire && edge ? { drought: 0 } : {}) });
       if (style === "watch") {
         if (edge) {
           this.log("info", `Signal found${where}: every rule holds. (Watch only, so nothing is traded.)`);

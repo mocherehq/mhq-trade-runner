@@ -13,7 +13,9 @@ export type Plan = "martingale" | "fixed" | "dalembert" | "oscar" | "fibonacci" 
 //  watch:  never trade; only say when the signal shows up
 //  burst:  trade a few in a row, then rest, then again while the rules hold
 //  pulse:  while the rules hold, one trade every few ticks
-export type Style = "flow" | "sniper" | "hitrun" | "watch" | "burst" | "pulse";
+//  hunter: wait for a long drought without the signal, then strike once when it returns
+//  chase:  after a loss a market rests for a while; markets that keep winning keep trading
+export type Style = "flow" | "sniper" | "hitrun" | "watch" | "burst" | "pulse" | "hunter" | "chase";
 
 export type Risk = {
   stake: number;
@@ -50,6 +52,12 @@ export type Risk = {
   burstN?: number; // burst: trades in one burst
   burstRest?: number; // burst: ticks to rest between bursts
   pulseEvery?: number; // pulse: one trade every this many ticks
+  huntWait?: number; // hunter: ticks without the signal before it strikes
+  chaseRest?: number; // chase: ticks a market rests after a loss
+  resetAfter?: number; // after this many losses in a row, go back to the first stake (0 = off)
+  compoundOn?: boolean; // raise the first stake as profit grows
+  compoundStep?: number; // every this many dollars of profit...
+  compoundPct?: number; // ...the first stake grows by this percent
 };
 
 export type Session = {
@@ -105,7 +113,7 @@ export function riskProblem(input: Risk, balance: number): string | null {
   if (r.cooldown !== undefined && !(r.cooldown >= 0 && r.cooldown <= 600)) return "Wait between trades must be between 0 and 600 ticks.";
   for (const t of [r.windowFrom, r.windowTo]) if (t && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) return "Trading hours must look like 08:30.";
   if ((r.windowFrom && !r.windowTo) || (!r.windowFrom && r.windowTo)) return "Set both the start and the end of the trading hours, or neither.";
-  for (const [v, what] of [[r.chainAfter, "Switch after"], [r.winStreakStop, "Wins in a row"], [r.perHour, "Trades per hour"], [r.burstN, "Burst size"], [r.burstRest, "Burst rest"], [r.pulseEvery, "Pulse gap"], [r.trailGive, "Trailing give-back"]] as const) {
+  for (const [v, what] of [[r.chainAfter, "Switch after"], [r.winStreakStop, "Wins in a row"], [r.perHour, "Trades per hour"], [r.burstN, "Burst size"], [r.burstRest, "Burst rest"], [r.pulseEvery, "Pulse gap"], [r.huntWait, "Hunter wait"], [r.chaseRest, "Chase rest"], [r.resetAfter, "Reset after"], [r.compoundStep, "Compound step"], [r.compoundPct, "Compound percent"], [r.trailGive, "Trailing give-back"]] as const) {
     if (v !== undefined && !(v >= 0 && v <= 100000)) return `${what} must be a positive number.`;
   }
   if (r.panicPct !== undefined && !(r.panicPct >= 0 && r.panicPct <= 100)) return "Panic stop must be between 0 and 100 percent.";
@@ -118,7 +126,9 @@ const FIB = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377];
 
 // The next stake, by the chosen plan. `unit` is the first stake.
 export function planNext(s: Session, r: Risk, stake: number, profit: number): { next: number; step: number; cycle: number } {
-  const unit = r.stake;
+  const made = round2(s.pnl + profit);
+  const grown = r.compoundOn && (r.compoundStep ?? 0) > 0 ? 1 + ((r.compoundPct ?? 10) / 100) * Math.max(0, Math.floor(made / (r.compoundStep ?? 1))) : 1;
+  const unit = round2(r.stake * grown);
   const won = profit > 0;
   const mult = r.martingale >= 1 ? r.martingale : 2;
   switch (r.plan ?? "martingale") {
@@ -150,7 +160,9 @@ export function planNext(s: Session, r: Risk, stake: number, profit: number): { 
 export function afterTrade(s: Session, r: Risk, stake: number, profit: number): Session {
   const won = profit > 0;
   const lossStreak = won ? 0 : s.lossStreak + 1;
-  const plan = planNext(s, r, stake, profit);
+  const raw = planNext(s, r, stake, profit);
+  // Too many losses in a row: take the loss and start again from the first stake.
+  const plan = (r.resetAfter ?? 0) > 0 && lossStreak >= (r.resetAfter ?? 0) ? { next: round2(r.stake), step: 0, cycle: 0 } : raw;
   return {
     trades: s.trades + 1,
     wins: s.wins + (won ? 1 : 0),
