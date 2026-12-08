@@ -23,7 +23,7 @@ jobs:
           BASE: https://mhqautomates.site
         run: |
           TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$BASE" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).value))')
-          curl -sS -m 60 -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE/api/trade/cloud/watch"
+          curl -sS --fail-with-body -m 60 -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE/api/trade/cloud/watch"
       - name: Keep this repository active
         run: |
           LAST=$(git log -1 --format=%ct)
