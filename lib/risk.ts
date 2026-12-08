@@ -106,13 +106,11 @@ export function riskProblem(input: Risk, balance: number): string | null {
   const r = resolveRisk(input, balance);
   if (!(r.stake >= 0.35)) return "The stake must be at least 0.35.";
   if (!(r.martingale >= 1 && r.martingale <= 10)) return "Martingale must be between 1 (off) and 10.";
-  if (!(r.maxStake >= r.stake)) return "The largest stake must be at least the first stake.";
+  if (r.maxStake > 0 && !(r.maxStake >= r.stake)) return "The largest stake must be at least the first stake, or switch it off.";
   if (!(r.takeProfit > 0)) return "Set a take profit.";
   if (!(r.stopLoss > 0)) return "Set a stop loss.";
-  if (!(r.runs >= 1)) return "Runs must be at least 1.";
+  if (!(r.runs >= 0)) return "Most runs must be a number, or switch it off.";
   if (r.cooldown !== undefined && !(r.cooldown >= 0 && r.cooldown <= 600)) return "Wait between trades must be between 0 and 600 ticks.";
-  for (const t of [r.windowFrom, r.windowTo]) if (t && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) return "Trading hours must look like 08:30.";
-  if ((r.windowFrom && !r.windowTo) || (!r.windowFrom && r.windowTo)) return "Set both the start and the end of the trading hours, or neither.";
   for (const [v, what] of [[r.chainAfter, "Switch after"], [r.winStreakStop, "Wins in a row"], [r.perHour, "Trades per hour"], [r.burstN, "Burst size"], [r.burstRest, "Burst rest"], [r.pulseEvery, "Pulse gap"], [r.huntWait, "Hunter wait"], [r.chaseRest, "Chase rest"], [r.resetAfter, "Reset after"], [r.compoundStep, "Compound step"], [r.compoundPct, "Compound percent"], [r.trailGive, "Trailing give-back"]] as const) {
     if (v !== undefined && !(v >= 0 && v <= 100000)) return `${what} must be a positive number.`;
   }
@@ -182,12 +180,12 @@ export function afterTrade(s: Session, r: Risk, stake: number, profit: number): 
 
 // The limits that cover ALL the markets together: profit, loss and runs.
 export function limitReason(s: Session, r: Risk): string | null {
-  if (r.trailOn) {
+  if (r.trailOn && r.takeProfit > 0) {
     const give = r.trailGive && r.trailGive > 0 ? r.trailGive : Math.max(0.01, r.takeProfit / 2);
     if (s.peak >= r.takeProfit && s.pnl <= s.peak - give) return `Take profit reached: the profit was kept (+${s.pnl.toFixed(2)}, best was +${s.peak.toFixed(2)}).`;
-  } else if (s.pnl >= r.takeProfit) return `Take profit reached (+${r.takeProfit.toFixed(2)}).`;
-  if (s.pnl <= -r.stopLoss) return `Stop loss reached (-${r.stopLoss.toFixed(2)}).`;
-  if (s.trades >= r.runs) return `All ${r.runs} runs done.`;
+  } else if (r.takeProfit > 0 && s.pnl >= r.takeProfit) return `Take profit reached (+${r.takeProfit.toFixed(2)}).`;
+  if (r.stopLoss > 0 && s.pnl <= -r.stopLoss) return `Stop loss reached (-${r.stopLoss.toFixed(2)}).`;
+  if (r.runs > 0 && s.trades >= r.runs) return `All ${r.runs} runs done.`;
   return null;
 }
 
@@ -195,7 +193,7 @@ export function limitReason(s: Session, r: Risk): string | null {
 export function laneReason(s: Session, r: Risk, balance: number): string | null {
   if (r.maxLossStreak > 0 && s.lossStreak >= r.maxLossStreak) return `${s.lossStreak} losses in a row.`;
   if ((r.winStreakStop ?? 0) > 0 && s.winStreak >= (r.winStreakStop ?? 0)) return `${s.winStreak} wins in a row.`;
-  if (s.nextStake > r.maxStake) return `The next stake (${s.nextStake.toFixed(2)}) is above your largest stake.`;
+  if (r.maxStake > 0 && s.nextStake > r.maxStake) return `The next stake (${s.nextStake.toFixed(2)}) is above your largest stake.`;
   if (s.nextStake > balance) return "The next stake is more than your balance.";
   return null;
 }

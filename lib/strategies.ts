@@ -48,7 +48,9 @@ export type SequenceRule = {
 };
 
 // ---- strategies the owner builds. Any rules, any contract, any markets.
-export type Op = "<" | "<=" | ">" | ">=";
+export type Op = "<" | "<=" | ">" | ">=" | "==" | "!=";
+export type LastTest = "gt" | "gte" | "lt" | "lte" | "eq" | "neq" | "even" | "odd" | "between" | "outside";
+export type Pattern = "same" | "rising" | "falling" | "up-or-level" | "down-or-level" | "alternating" | "all-different";
 export type Cond =
   | { t: "digitPct"; digit: number; op: Op; value: number } // a digit's share of the last 1000 ticks
   | { t: "greenIn"; lo: number; hi: number } // the most common digit sits in this range
@@ -57,10 +59,22 @@ export type Cond =
   | { t: "redPct"; op: Op; value: number }
   | { t: "greenGap"; vs: number; op: Op; value: number } // green share minus this digit's share
   | { t: "share"; side: "over" | "under" | "even" | "odd" | "match" | "differ"; n: number; op: Op; value: number } // share of digits that would win
-  | { t: "last"; k: number; test: "gt" | "lt" | "even" | "odd" | "between"; a: number; b: number } // the last k digits all pass
+  | { t: "last"; k: number; test: LastTest; a: number; b: number } // the last k digits all pass
   | { t: "strongSide"; side: "even" | "odd" } // more digits over 10% on this side than the other
   | { t: "sideGap"; side: "even" | "odd"; op: Op; value: number } // this side's share minus the other's
-  | { t: "trend"; k: number; dir: "up" | "down" }; // the price moved one way on each of the last k ticks
+  | { t: "trend"; k: number; dir: "up" | "down" } // the price moved one way on each of the last k ticks
+  | { t: "greenDigit"; op: Op; digit: number } // which digit the green circle sits on
+  | { t: "redDigit"; op: Op; digit: number }
+  | { t: "spread"; op: Op; value: number } // green share minus red share
+  | { t: "digitVs"; a: number; b: number; op: Op; value: number } // digit A's share minus digit B's share
+  | { t: "digitRank"; digit: number; op: Op; rank: number } // 1 = the most common digit, 10 = the least
+  | { t: "pattern"; k: number; pattern: Pattern } // the last k digits follow a pattern
+  | { t: "lastIs"; back: number; op: Op; digit: number } // the digit that came `back` ticks ago (0 = the latest)
+  | { t: "since"; digit: number; op: Op; value: number } // ticks since this digit last came
+  | { t: "count"; digit: number; window: number; op: Op; value: number } // times this digit came in the last `window` ticks
+  | { t: "recent"; side: "over" | "under" | "even" | "odd" | "match" | "differ"; n: number; window: number; op: Op; value: number } // winning share in just the last `window` ticks
+  | { t: "priceChange"; k: number; op: Op; value: number } // how far the price moved over the last k ticks (up is positive)
+  | { t: "priceAvg"; k: number; dir: "above" | "below" }; // the price is above or below its average of the last k ticks
 
 export type CustomEntry = Entry | { kind: "now" };
 
@@ -402,8 +416,10 @@ export function scanLabel(ev: Evaluation): "ready" | "close" | "far" {
 }
 
 // ---- reading a market against a strategy the owner built
-const OPS: Record<Op, (a: number, b: number) => boolean> = { "<": (a, b) => a < b, "<=": (a, b) => a <= b, ">": (a, b) => a > b, ">=": (a, b) => a >= b };
-const OP_WORDS: Record<Op, string> = { "<": "below", "<=": "at most", ">": "above", ">=": "at least" };
+const OPS: Record<Op, (a: number, b: number) => boolean> = { "<": (a, b) => a < b, "<=": (a, b) => a <= b, ">": (a, b) => a > b, ">=": (a, b) => a >= b, "==": (a, b) => Math.abs(a - b) < 1e-9, "!=": (a, b) => Math.abs(a - b) >= 1e-9 };
+export const OP_WORDS: Record<Op, string> = { "<": "below", "<=": "at most", ">": "above", ">=": "at least", "==": "exactly", "!=": "anything but" };
+const TEST_WORDS: Record<LastTest, string> = { gt: "above", gte: "at least", lt: "below", lte: "at most", eq: "exactly", neq: "not", even: "even", odd: "odd", between: "between", outside: "outside" };
+const PATTERN_WORDS: Record<Pattern, string> = { same: "the same digit", rising: "going up each time", falling: "going down each time", "up-or-level": "never going down", "down-or-level": "never going up", alternating: "swapping even and odd each time", "all-different": "all different" };
 const SIDE_WORDS = { over: "Over", under: "Under", even: "Even", odd: "Odd", match: "Matches", differ: "Differs" } as const;
 
 export function condLabel(c: Cond): string {
@@ -416,12 +432,24 @@ export function condLabel(c: Cond): string {
     case "greenGap": return `Green beats digit ${c.vs} by ${OP_WORDS[c.op]} ${c.value} points`;
     case "share": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share ${OP_WORDS[c.op]} ${c.value}%`;
     case "last": {
-      const what = c.test === "gt" ? `above ${c.a}` : c.test === "lt" ? `below ${c.a}` : c.test === "between" ? `between ${c.a} and ${c.b}` : c.test;
+      const what = c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_WORDS[c.test]} ${c.a} and ${c.b}` : `${TEST_WORDS[c.test]} ${c.a}`;
       return `Last ${c.k} digit${c.k > 1 ? "s" : ""} all ${what}`;
     }
     case "strongSide": return `More ${c.side} digits over 10% than ${c.side === "even" ? "odd" : "even"}`;
     case "sideGap": return `${c.side === "even" ? "Even" : "Odd"} ahead of ${c.side === "even" ? "odd" : "even"} by ${OP_WORDS[c.op]} ${c.value} points`;
     case "trend": return `Price ${c.dir === "up" ? "rose" : "fell"} on each of the last ${c.k} ticks`;
+    case "greenDigit": return `Green circle is ${OP_WORDS[c.op]} digit ${c.digit}`;
+    case "redDigit": return `Red circle is ${OP_WORDS[c.op]} digit ${c.digit}`;
+    case "spread": return `Green minus red is ${OP_WORDS[c.op]} ${c.value} points`;
+    case "digitVs": return `Digit ${c.a} minus digit ${c.b} is ${OP_WORDS[c.op]} ${c.value} points`;
+    case "digitRank": return `Digit ${c.digit} ranks ${OP_WORDS[c.op]} number ${c.rank} (1 is the green circle)`;
+    case "pattern": return `Last ${c.k} digits: ${PATTERN_WORDS[c.pattern]}`;
+    case "lastIs": return c.back === 0 ? `The latest digit is ${OP_WORDS[c.op]} ${c.digit}` : `The digit ${c.back} tick${c.back > 1 ? "s" : ""} ago is ${OP_WORDS[c.op]} ${c.digit}`;
+    case "since": return `Digit ${c.digit} last came ${OP_WORDS[c.op]} ${c.value} ticks ago`;
+    case "count": return `Digit ${c.digit} came ${OP_WORDS[c.op]} ${c.value} times in the last ${c.window} ticks`;
+    case "recent": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share in the last ${c.window} ticks is ${OP_WORDS[c.op]} ${c.value}%`;
+    case "priceChange": return `Price moved ${OP_WORDS[c.op]} ${c.value} over the last ${c.k} ticks`;
+    case "priceAvg": return `Price is ${c.dir} its average of the last ${c.k} ticks`;
   }
 }
 
@@ -443,7 +471,21 @@ function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: re
     }
     case "last": {
       const tail = digits.slice(-c.k);
-      const pass = (d: number) => c.test === "gt" ? d > c.a : c.test === "lt" ? d < c.a : c.test === "even" ? d % 2 === 0 : c.test === "odd" ? d % 2 === 1 : d >= c.a && d <= c.b;
+      const lo = Math.min(c.a, c.b), hi = Math.max(c.a, c.b);
+      const pass = (d: number) => {
+        switch (c.test) {
+          case "gt": return d > c.a;
+          case "gte": return d >= c.a;
+          case "lt": return d < c.a;
+          case "lte": return d <= c.a;
+          case "eq": return d === c.a;
+          case "neq": return d !== c.a;
+          case "even": return d % 2 === 0;
+          case "odd": return d % 2 === 1;
+          case "between": return d >= lo && d <= hi;
+          case "outside": return d < lo || d > hi;
+        }
+      };
       const ok = tail.length === c.k && tail.every(pass);
       return { label, ok, value: tail.length === c.k ? tail.join(" ") : "waiting for ticks" };
     }
@@ -463,10 +505,71 @@ function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: re
       const ok = tail.length === c.k + 1 && tail.every((q, i) => i === 0 || (c.dir === "up" ? q > tail[i - 1] : q < tail[i - 1]));
       return { label, ok, value: tail.length === c.k + 1 ? (ok ? (c.dir === "up" ? "rising" : "falling") : "no") : "waiting for ticks" };
     }
+    case "greenDigit": return { label, ok: OPS[c.op](s.green, c.digit), value: `on ${s.green}` };
+    case "redDigit": return { label, ok: OPS[c.op](s.red, c.digit), value: `on ${s.red}` };
+    case "spread": {
+      const gap = s.pct[s.green] - s.pct[s.red];
+      return { label, ok: OPS[c.op](gap, c.value), value: `${gap.toFixed(1)} pts` };
+    }
+    case "digitVs": {
+      const gap = (s.pct[c.a] ?? 0) - (s.pct[c.b] ?? 0);
+      return { label, ok: OPS[c.op](gap, c.value), value: `${gap.toFixed(1)} pts` };
+    }
+    case "digitRank": {
+      const rank = 1 + s.pct.filter((p) => p > (s.pct[c.digit] ?? 0)).length;
+      return { label, ok: OPS[c.op](rank, c.rank), value: `number ${rank}` };
+    }
+    case "pattern": {
+      const t = digits.slice(-c.k);
+      const pairs = t.slice(1).map((d, i) => [t[i], d] as const);
+      const ok = t.length === c.k && (
+        c.pattern === "same" ? t.every((d) => d === t[0])
+          : c.pattern === "rising" ? pairs.every(([a, b]) => b > a)
+            : c.pattern === "falling" ? pairs.every(([a, b]) => b < a)
+              : c.pattern === "up-or-level" ? pairs.every(([a, b]) => b >= a)
+                : c.pattern === "down-or-level" ? pairs.every(([a, b]) => b <= a)
+                  : c.pattern === "alternating" ? pairs.every(([a, b]) => a % 2 !== b % 2)
+                    : new Set(t).size === t.length
+      );
+      return { label, ok, value: t.length === c.k ? t.join(" ") : "waiting for ticks" };
+    }
+    case "lastIs": {
+      const d = digits[digits.length - 1 - c.back];
+      return { label, ok: d !== undefined && OPS[c.op](d, c.digit), value: d === undefined ? "waiting for ticks" : String(d) };
+    }
+    case "since": {
+      const at = digits.lastIndexOf(c.digit);
+      const ago = at < 0 ? digits.length : digits.length - 1 - at;
+      return { label, ok: OPS[c.op](ago, c.value), value: `${ago} ago` };
+    }
+    case "count": {
+      const tail = digits.slice(-c.window);
+      const n = tail.filter((d) => d === c.digit).length;
+      return { label, ok: tail.length === c.window && OPS[c.op](n, c.value), value: tail.length === c.window ? `${n} times` : "waiting for ticks" };
+    }
+    case "recent": {
+      const tail = digits.slice(-c.window);
+      if (tail.length < c.window) return { label, ok: false, value: "waiting for ticks" };
+      const share = winShare({ type: ({ over: "DIGITOVER", under: "DIGITUNDER", even: "DIGITEVEN", odd: "DIGITODD", match: "DIGITMATCH", differ: "DIGITDIFF" } as const)[c.side], barrier: c.n, ticks: 1 }, digitStats(tail));
+      return { label, ok: OPS[c.op](share, c.value), value: f1(share) };
+    }
+    case "priceChange": {
+      const tail = quotes.slice(-(c.k + 1));
+      if (tail.length < c.k + 1) return { label, ok: false, value: "waiting for ticks" };
+      const move = tail[tail.length - 1] - tail[0];
+      return { label, ok: OPS[c.op](move, c.value), value: move.toFixed(3) };
+    }
+    case "priceAvg": {
+      const tail = quotes.slice(-c.k);
+      if (tail.length < c.k) return { label, ok: false, value: "waiting for ticks" };
+      const avg = tail.reduce((n, q) => n + q, 0) / tail.length;
+      const now = tail[tail.length - 1];
+      return { label, ok: c.dir === "above" ? now > avg : now < avg, value: now > avg ? "above" : now < avg ? "below" : "level" };
+    }
   }
 }
 
-const needsStats = (c: Cond) => c.t !== "last" && c.t !== "trend";
+const needsStats = (c: Cond) => !["last", "trend", "pattern", "lastIs", "since", "count", "recent", "priceChange", "priceAvg"].includes(c.t);
 
 export function evaluateCustom(st: Custom, digits: readonly number[], quotes: readonly number[] = []): Evaluation {
   const s = digitStats(digits);
@@ -525,6 +628,18 @@ export const newCond = (t: Cond["t"]): Cond => {
     case "strongSide": return { t, side: "even" };
     case "sideGap": return { t, side: "even", op: ">=", value: 1.5 };
     case "trend": return { t, k: 3, dir: "up" };
+    case "greenDigit": return { t, op: ">=", digit: 5 };
+    case "redDigit": return { t, op: "<=", digit: 3 };
+    case "spread": return { t, op: ">=", value: 3 };
+    case "digitVs": return { t, a: 5, b: 2, op: ">=", value: 1 };
+    case "digitRank": return { t, digit: 2, op: ">=", rank: 8 };
+    case "pattern": return { t, k: 3, pattern: "same" };
+    case "lastIs": return { t, back: 0, op: ">=", digit: 5 };
+    case "since": return { t, digit: 2, op: ">=", value: 20 };
+    case "count": return { t, digit: 2, window: 50, op: "<=", value: 3 };
+    case "recent": return { t, side: "over", n: 2, window: 50, op: ">=", value: 75 };
+    case "priceChange": return { t, k: 5, op: ">=", value: 0.5 };
+    case "priceAvg": return { t, k: 20, dir: "above" };
   }
 };
 
@@ -540,6 +655,18 @@ export const COND_NAMES: Record<Cond["t"], string> = {
   strongSide: "Even or odd has more strong digits",
   sideGap: "Even versus odd gap",
   trend: "Price keeps rising or falling",
+  greenDigit: "Which digit the green circle is on",
+  redDigit: "Which digit the red circle is on",
+  spread: "Green minus red (how uneven the digits are)",
+  digitVs: "One digit's share minus another's",
+  digitRank: "A digit's rank (1st most common ... 10th)",
+  pattern: "A pattern in the last few digits",
+  lastIs: "A digit that just came (latest, one ago, two ago…)",
+  since: "Ticks since a digit last came (a drought)",
+  count: "How often a digit came in the last few ticks",
+  recent: "Winning share over only the last few ticks",
+  priceChange: "How far the price moved over a few ticks",
+  priceAvg: "Price above or below its recent average",
 };
 
 export const emptyCustom = (id: string): Custom => ({

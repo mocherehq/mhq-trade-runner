@@ -61,9 +61,9 @@ export function cleanPlan(raw: unknown): CloudPlan {
     .map((x) => ({
       start: String(x.start),
       minutes: Math.round(clamp(x.minutes, 0, 1439, 0)),
-      takeProfit: round2(clamp(x.takeProfit, 0.01, 100000, 5)),
-      stopLoss: round2(clamp(x.stopLoss, 0.01, 100000, 10)),
-      runs: Math.round(clamp(x.runs, 1, 100000, 100)),
+      takeProfit: round2(clamp(x.takeProfit, 0, 100000, 5)), // 0 = no target
+      stopLoss: round2(clamp(x.stopLoss, 0, 100000, 10)), // 0 = no stop loss
+      runs: Math.round(clamp(x.runs, 0, 100000, 100)), // 0 = no limit
       strategyId: typeof x.strategyId === "string" ? x.strategyId.slice(0, 60) : undefined,
     }))
     .sort((a, b) => a.start.localeCompare(b.start));
@@ -249,8 +249,8 @@ export class CloudController {
         const base = this.engine.get().risk;
         this.engine.setRisk({
           takeProfitUnit: "usd", stopLossUnit: "usd", stakeUnit: base.stakeUnit,
-          takeProfit: Math.max(0.01, round2(s.takeProfit - carry)),
-          stopLoss: Math.max(0.01, round2(s.stopLoss + carry)),
+          takeProfit: s.takeProfit > 0 ? Math.max(0.01, round2(s.takeProfit - carry)) : 0,
+          stopLoss: s.stopLoss > 0 ? Math.max(0.01, round2(s.stopLoss + carry)) : 0,
           runs: s.runs,
         });
         if (s.strategyId) this.engine.selectStrategy(s.strategyId);
@@ -264,7 +264,8 @@ export class CloudController {
       this.state.active = idx >= 0 ? { idx, carry, startedAt: Date.now() } : null;
       this.io.save(this.state);
       if (s) {
-        this.io.tell({ key: `session-start:${idx}`, kind: "enter", title: `Session ${idx + 1} started`, body: `Target +${s.takeProfit.toFixed(2)}, limit -${s.stopLoss.toFixed(2)}${s.minutes ? `, up to ${s.minutes} minutes` : ""}.` });
+        const bits = [s.takeProfit > 0 ? `target +${s.takeProfit.toFixed(2)}` : "no target", s.stopLoss > 0 ? `limit -${s.stopLoss.toFixed(2)}` : "no stop loss", s.minutes ? `up to ${s.minutes} minutes` : "no time limit"];
+        this.io.tell({ key: `session-start:${idx}`, kind: "enter", title: `Session ${idx + 1} started`, body: `${bits.join(", ")}.`.replace(/^./, (c) => c.toUpperCase()) });
       }
     } finally {
       this.starting = false;

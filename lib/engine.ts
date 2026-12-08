@@ -1,12 +1,12 @@
 import { digitStats, lastDigit } from "./digits";
-import { afterTrade, inHours, isRecovering, laneReason, limitReason, newSession, resolveRisk, riskProblem, round2, totalOf, type Risk, type Session } from "./risk";
+import { afterTrade, isRecovering, laneReason, limitReason, newSession, resolveRisk, riskProblem, round2, totalOf, type Risk, type Session } from "./risk";
 import {
   decide, effective, evaluate, library, newWatch, toCustom,
   type ContractSpec, type Custom, type Override, type Watch,
 } from "./strategies";
 import { DerivError, DerivSocket, type Link, type Msg } from "./socket";
 import { browserHost } from "./browser-host";
-import { nowNairobi, type Host, type Notice } from "./host";
+import type { Host, Notice } from "./host";
 
 // Everything the trading screen does lives here, outside React, so a bot keeps
 // running no matter which tab of the screen is open.
@@ -110,7 +110,7 @@ export class Engine {
       markets: FALLBACK, symbol: "R_100", decimals: 2,
       digits: [], quotes: [], last: null, feeds: {}, botMarkets: ["R_100"], lanes: [], custom: [], deleted: [], trash: [], purged: [],
       scan: {}, scanAt: 0, scanning: false,
-      strategyId: "over-1", overrides: {},
+      strategyId: "", overrides: {},
       risk: DEFAULT_RISK, runRisk: null, mode: "idle", session: null, inFlight: false, manualBusy: false,
       trades: [], journal: [], changes: [], recovering: false, paused: false, watch: newWatch(),
     };
@@ -171,12 +171,13 @@ export class Engine {
       const gone = [...binned, ...(Array.isArray(d.purged) ? d.purged.filter((x) => typeof x === "string") : [])];
       this.s = {
         ...this.s,
-        risk: { ...DEFAULT_RISK, ...(d.risk ?? {}) },
+        risk: { ...DEFAULT_RISK, ...(d.risk ?? {}), windowFrom: "", windowTo: "" },
         custom: mine,
         deleted: binned,
         trash: Array.isArray(d.trash) ? d.trash.filter((c) => c && c.kind === "custom" && typeof c.id === "string") : [],
         purged: Array.isArray(d.purged) ? d.purged.filter((x) => typeof x === "string") : [],
-        strategyId: typeof d.strategyId === "string" && (d.strategyId === "" || library(mine, gone).some((x) => x.id === d.strategyId)) ? d.strategyId : (library(mine, gone)[0]?.id ?? ""),
+        // A strategy is only remembered if you chose it yourself (older saves had one picked for you).
+        strategyId: (d as { picked?: boolean }).picked === true && typeof d.strategyId === "string" && library(mine, gone).some((x) => x.id === d.strategyId) ? d.strategyId : "",
         overrides: d.overrides ?? {},
         trades: Array.isArray(d.trades) ? d.trades.slice(0, MAX_TRADES) : [],
         journal: Array.isArray(d.journal) ? d.journal.slice(0, MAX_LINES) : [],
@@ -190,7 +191,7 @@ export class Engine {
   private save() {
     try {
       const { risk, strategyId, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
-      this.host.save(JSON.stringify({ risk, strategyId, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets }));
+      this.host.save(JSON.stringify({ picked: strategyId !== "", risk, strategyId, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets }));
     } catch {
       // full or blocked: nothing to do
     }
@@ -199,7 +200,7 @@ export class Engine {
   // The settings a cloud run needs to trade the same way as this screen.
   exportProfile() {
     const { risk, strategyId, overrides, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
-    return { risk, strategyId, overrides, symbol, custom, deleted, trash, purged, botMarkets };
+    return { picked: strategyId !== "", risk, strategyId, overrides, symbol, custom, deleted, trash, purged, botMarkets };
   }
 
   private log(tone: Line["tone"], text: string) {
@@ -321,6 +322,7 @@ export class Engine {
   // Only where the host remembers it (a browser), so a reload does not tell you again.
   private alertReady() {
     if (this.s.mode !== "idle" || !this.s.account || !this.host.alertedAt || !this.host.markAlerted) return;
+    if (!library(this.s.custom, this.hidden()).some((x) => x.id === this.s.strategyId)) return; // nothing chosen, nothing to watch for
     const st = this.strategy();
     for (const m of this.s.markets) {
       const digits = m.symbol === this.s.symbol && this.s.digits.length ? this.s.digits : this.s.scan[m.symbol];
@@ -449,6 +451,12 @@ export class Engine {
       deleted: this.s.deleted.filter((x) => x !== id),
       purged: wasBuiltIn ? [...this.s.purged, id] : this.s.purged,
     });
+    this.save();
+  }
+  // Deletes everything in the bin for good.
+  purgeAll() {
+    if (this.s.mode !== "idle") return;
+    this.set({ trash: [], deleted: [], purged: [...new Set([...this.s.purged, ...this.s.deleted])] });
     this.save();
   }
   restoreAll() {
@@ -761,7 +769,7 @@ export class Engine {
     const seen = { ok: ev.ready, met: ev.met, of: ev.of, since: lane.inFlight ? 0 : lane.since + 1, rest: Math.max(0, lane.rest - 1), drought: ev.ready ? lane.drought : lane.drought + 1 };
     if (lane.inFlight || lane.lastActed === epoch) return this.patchLane(symbol, seen);
     // Outside the trading hours, or paused: watch, but place nothing new.
-    if (this.s.paused || !inHours(rule.windowFrom, rule.windowTo, nowNairobi())) return this.patchLane(symbol, seen);
+    if (this.s.paused) return this.patchLane(symbol, seen);
     const recovering = isRecovering(lane.session, rule);
     const name = this.nameOf(symbol);
     const where = this.s.lanes.length > 1 ? ` on ${name}` : "";
