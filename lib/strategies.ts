@@ -708,3 +708,17 @@ export const emptyCustom = (id: string): Custom => ({
   id, name: "", blurb: "My own strategy.", source: "custom", group: "Yours", kind: "custom",
   contract: { type: "DIGITOVER", barrier: 2, ticks: 1 }, groups: [], entry: { kind: "now" }, markets: [],
 });
+
+// A step of a recovery chain: either a strategy, or a plain trade ("rec:DIGITEVEN",
+// "rec:DIGITOVER:3") that is placed on every tick until the losses are won back.
+export function chainStrategy(id: string, overrides: Record<string, Override>, mine: readonly Custom[] = []): Strategy {
+  if (id.startsWith("rec:")) {
+    const [, type, barrier] = id.split(":");
+    const spec: ContractSpec = { type: (type as ContractType) ?? "DIGITEVEN", barrier: barrier === undefined || barrier === "" ? undefined : Number(barrier), ticks: 1 };
+    const name = `${recoveryName(spec)} (recovery)`;
+    return { ...emptyCustom(id), name, blurb: "A plain trade to win the losses back.", contract: spec, groups: [], entry: { kind: "now" } };
+  }
+  return effective(id, overrides, mine);
+}
+export const recoveryName = (c: { type: string; barrier?: number }) =>
+  ({ DIGITEVEN: "Even", DIGITODD: "Odd", DIGITOVER: `Over ${c.barrier}`, DIGITUNDER: `Under ${c.barrier}`, DIGITMATCH: `Matches ${c.barrier}`, DIGITDIFF: `Differs ${c.barrier}` } as Record<string, string>)[c.type] ?? c.type;

@@ -10,7 +10,7 @@ export type Notice = {
   title: string;
   body: string;
   email?: boolean; // also by email (the big events)
-  kind?: "enter" | "leave" | "win" | "loss" | "stop" | "signal" | "target" | "warn" | "info";
+  kind?: "enter" | "leave" | "win" | "loss" | "bought" | "stop" | "signal" | "target" | "warn" | "info";
 };
 
 // Thrown when trying again cannot help (a missing token, an ended login).

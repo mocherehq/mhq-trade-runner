@@ -53,6 +53,8 @@ export function browserHost(): Host {
       }
     },
     tell(n) {
+      // Every single trade would flood a phone; those go to Telegram in the cloud only.
+      if (n.kind === "bought" || n.kind === "win" || n.kind === "loss") return;
       void fetch("/api/trade/deriv/notify", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: n.title, body: n.body, email: n.email === true }),

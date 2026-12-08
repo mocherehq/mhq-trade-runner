@@ -103,7 +103,7 @@ export async function runRunner(options: Options): Promise<{ ended: string; note
         session: snap.session, paused: snap.paused, markets: snap.lanes.map((l) => ({ symbol: l.symbol, armed: l.armed, stopped: l.stopped })),
       },
       lines: out,
-      trades: fresh.map((t) => ({ id: t.id, at: t.at, symbol: t.symbol, type: t.type, barrier: t.barrier ?? null, stake: t.stake, payout: t.payout, profit: t.profit })),
+      trades: fresh.map((t) => ({ id: t.id, at: t.at, symbol: t.symbol, type: t.type, barrier: t.barrier ?? null, stake: t.stake, payout: t.payout, profit: t.profit, entry: t.entry ?? "", exit: t.exit ?? "" })),
       ...extra,
     }).catch(() => null);
     if (!r) { lines.unshift(...out); return null; }   // MHQ unreachable: keep the lines and try again

@@ -18,7 +18,8 @@ export type SessionPlan = {
 
 export type CloudPlan = {
   kind: Kind;
-  hours: number; // how long the whole run lasts (1 to 168)
+  hours: number; // stop after this many hours; 0 = no time limit (it runs until a stop, target or limit ends it)
+  unit?: "usd" | "pct"; // session targets and stops in dollars or in percent of the balance when the session starts
   sessions: SessionPlan[]; // empty = one continuous run with the normal limits
   repeatDays: boolean; // the sessions come back every day for the whole run
   dailyGoal: number; // bank it: stop for the day once the day's profit reaches this (0 = off)
@@ -45,7 +46,7 @@ export const newCloudState = (now = new Date()): CloudState => ({
   day: dayNairobi(now), done: [], todayPnl: 0, totalPnl: 0, trades: 0, wins: 0, losses: 0, closedDay: false, active: null, finished: null, sessionsRun: 0, staked: 0, paid: 0,
 });
 
-export const DEFAULT_PLAN: CloudPlan = { kind: "demo", hours: 6, sessions: [], repeatDays: true, dailyGoal: 0, dailyLoss: 0 };
+export const DEFAULT_PLAN: CloudPlan = { kind: "demo", hours: 0, sessions: [], repeatDays: true, dailyGoal: 0, dailyLoss: 0 };
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const clamp = (n: unknown, lo: number, hi: number, fallback: number) => {
@@ -71,7 +72,8 @@ export function cleanPlan(raw: unknown): CloudPlan {
     .sort((a, b) => a.start.localeCompare(b.start));
   return {
     kind: p.kind === "real" ? "real" : "demo",
-    hours: Math.round(clamp(p.hours, 1, 168, 6)),
+    hours: Math.round(clamp(p.hours, 0, 168, 0)),
+    unit: p.unit === "pct" ? "pct" : "usd",
     sessions,
     repeatDays: p.repeatDays !== false,
     dailyGoal: round2(clamp(p.dailyGoal, 0, 100000, 0)),
@@ -245,6 +247,11 @@ export class CloudController {
     if (!this.plan.repeatDays && st.done.length >= this.plan.sessions.length) this.done("All the sessions are done.");
   }
 
+  // A session number in dollars: as typed, or a percent of the balance right now.
+  private dollars(n: number): number {
+    return this.plan.unit === "pct" ? round2(((this.engine.get().account?.balance ?? 0) * n) / 100) : n;
+  }
+
   private async begin(idx: number, carry: number) {
     this.starting = true;
     try {
@@ -253,8 +260,8 @@ export class CloudController {
         const base = this.engine.get().risk;
         this.engine.setRisk({
           takeProfitUnit: "usd", stopLossUnit: "usd", stakeUnit: base.stakeUnit,
-          takeProfit: s.takeProfit > 0 ? Math.max(0.01, round2(s.takeProfit - carry)) : 0,
-          stopLoss: s.stopLoss > 0 ? Math.max(0.01, round2(s.stopLoss + carry)) : 0,
+          takeProfit: s.takeProfit > 0 ? Math.max(0.01, round2(this.dollars(s.takeProfit) - carry)) : 0,
+          stopLoss: s.stopLoss > 0 ? Math.max(0.01, round2(this.dollars(s.stopLoss) + carry)) : 0,
           runs: s.runs,
         });
         if (s.strategyId) this.engine.selectStrategy(s.strategyId);

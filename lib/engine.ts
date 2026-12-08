@@ -1,7 +1,7 @@
 import { digitStats, lastDigit } from "./digits";
 import { afterTrade, isRecovering, laneReason, limitReason, newSession, resolveRisk, riskProblem, round2, totalOf, type Risk, type Session } from "./risk";
 import {
-  decide, effective, evaluate, library, newWatch, toCustom,
+  chainStrategy, decide, effective, evaluate, library, newWatch, toCustom,
   type ContractSpec, type Custom, type Override, type Watch,
 } from "./strategies";
 import { DerivError, DerivSocket, type Link, type Msg } from "./socket";
@@ -24,6 +24,7 @@ export type { Override };
 // One market the bot is trading. Each has its own rules, stake and run of losses;
 // the profit, loss and runs limits cover all of them together.
 export type Lane = {
+  key: string; sid: string; // one lane per strategy and market
   symbol: string; name: string;
   armed: boolean; recovering: boolean; inFlight: boolean;
   watch: Watch; session: Session; stopped: string | null; lastActed: number;
@@ -54,7 +55,7 @@ export type Snapshot = {
   trash: Custom[]; // the owner's own strategies in the bin (can be restored)
   purged: string[]; // built-in strategies deleted for good
   scan: Record<string, number[]>; scanAt: number; scanning: boolean;
-  strategyId: string; overrides: Record<string, Override>;
+  strategyId: string; strategyIds: string[]; overrides: Record<string, Override>;
   risk: Risk; runRisk: Risk | null; mode: Mode; session: Session | null; inFlight: boolean; manualBusy: boolean;
   trades: Trade[]; journal: Line[];
   changes: Line[]; // which rules flipped, and when
@@ -86,7 +87,7 @@ export class Engine {
   private listeners = new Set<() => void>();
   private pub: DerivSocket | null = null;
   private trade: DerivSocket | null = null;
-  private open = new Map<number, { stake: number; by: "bot" | "you"; symbol: string; at: number; watchdog: ReturnType<typeof setTimeout> }>();
+  private open = new Map<number, { stake: number; by: "bot" | "you"; symbol: string; lane?: string; at: number; watchdog: ReturnType<typeof setTimeout> }>();
   private calls: number[] = [];
   private lastTickAt = 0;
   private lastActedTick = 0;
@@ -110,7 +111,7 @@ export class Engine {
       markets: FALLBACK, symbol: "R_100", decimals: 2,
       digits: [], quotes: [], last: null, feeds: {}, botMarkets: ["R_100"], lanes: [], custom: [], deleted: [], trash: [], purged: [],
       scan: {}, scanAt: 0, scanning: false,
-      strategyId: "", overrides: {},
+      strategyId: "", strategyIds: [], overrides: {},
       risk: DEFAULT_RISK, runRisk: null, mode: "idle", session: null, inFlight: false, manualBusy: false,
       trades: [], journal: [], changes: [], recovering: false, paused: false, watch: newWatch(),
     };
@@ -179,6 +180,7 @@ export class Engine {
         // A strategy is only remembered if you chose it yourself (older saves had one picked for you).
         strategyId: (d as { picked?: boolean }).picked === true && typeof d.strategyId === "string" && library(mine, gone).some((x) => x.id === d.strategyId) ? d.strategyId : "",
         overrides: d.overrides ?? {},
+        strategyIds: (d as { picked?: boolean }).picked === true && Array.isArray((d as { strategyIds?: unknown }).strategyIds) ? ((d as { strategyIds: string[] }).strategyIds).filter((x) => typeof x === "string" && library(mine, gone).some((l) => l.id === x)) : [],
         trades: Array.isArray(d.trades) ? d.trades.slice(0, MAX_TRADES) : [],
         journal: Array.isArray(d.journal) ? d.journal.slice(0, MAX_LINES) : [],
         symbol: d.symbol ?? this.s.symbol,
@@ -190,8 +192,8 @@ export class Engine {
   }
   private save() {
     try {
-      const { risk, strategyId, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
-      this.host.save(JSON.stringify({ picked: strategyId !== "", risk, strategyId, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets }));
+      const { risk, strategyId, strategyIds, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
+      this.host.save(JSON.stringify({ picked: strategyId !== "", risk, strategyId, strategyIds, overrides, trades, journal, symbol, custom, deleted, trash, purged, botMarkets }));
     } catch {
       // full or blocked: nothing to do
     }
@@ -199,8 +201,8 @@ export class Engine {
 
   // The settings a cloud run needs to trade the same way as this screen.
   exportProfile() {
-    const { risk, strategyId, overrides, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
-    return { picked: strategyId !== "", risk, strategyId, overrides, symbol, custom, deleted, trash, purged, botMarkets };
+    const { risk, strategyId, strategyIds, overrides, symbol, custom, deleted, trash, purged, botMarkets } = this.s;
+    return { picked: strategyId !== "", risk, strategyId, strategyIds, overrides, symbol, custom, deleted, trash, purged, botMarkets };
   }
 
   private log(tone: Line["tone"], text: string) {
@@ -389,7 +391,16 @@ export class Engine {
   // ---- strategy and risk choices
   selectStrategy(id: string) {
     if (this.s.mode !== "idle" || !library(this.s.custom, this.hidden()).some((x) => x.id === id)) return;
-    this.set({ strategyId: id, watch: newWatch() });
+    this.set({ strategyId: id, strategyIds: [id], watch: newWatch() });
+    this.save();
+  }
+  // Several strategies at once: add one, or take one out (at least one stays).
+  toggleStrategy(id: string) {
+    if (this.s.mode !== "idle" || !library(this.s.custom, this.hidden()).some((x) => x.id === id)) return;
+    const have = this.s.strategyIds.length ? this.s.strategyIds : this.s.strategyId ? [this.s.strategyId] : [];
+    const next = have.includes(id) ? have.filter((x) => x !== id) : [...have, id];
+    if (!next.length) return;
+    this.set({ strategyIds: next, strategyId: next[0], watch: newWatch() });
     this.save();
   }
   resetOverride(id: string) {
@@ -414,7 +425,7 @@ export class Engine {
   saveCustom(c: Custom) {
     if (this.s.mode !== "idle") return;
     const has = this.s.custom.some((x) => x.id === c.id);
-    this.set({ custom: has ? this.s.custom.map((x) => (x.id === c.id ? c : x)) : [...this.s.custom, c], strategyId: c.id, watch: newWatch() });
+    this.set({ custom: has ? this.s.custom.map((x) => (x.id === c.id ? c : x)) : [...this.s.custom, c], strategyId: c.id, strategyIds: [c.id], watch: newWatch() });
     this.save();
   }
   // Built-in strategies that are out of sight: in the bin, or gone for good.
@@ -429,7 +440,9 @@ export class Engine {
     const trash = mine ? [...this.s.trash, mine] : this.s.trash;
     const deleted = mine || this.hidden().includes(id) ? this.s.deleted : [...this.s.deleted, id];
     const left = library(custom, [...deleted, ...this.s.purged]);
-    this.set({ custom, trash, deleted, strategyId: this.s.strategyId === id ? (left[0]?.id ?? "") : this.s.strategyId, watch: newWatch() });
+    const ids = this.s.strategyIds.filter((x) => x !== id);
+    const newId = this.s.strategyId === id ? (ids[0] ?? left[0]?.id ?? "") : this.s.strategyId;
+    this.set({ custom, trash, deleted, strategyId: newId, strategyIds: ids.length ? ids : newId ? [newId] : [], watch: newWatch() });
     this.save();
   }
   // Takes one strategy out of the bin.
@@ -471,7 +484,7 @@ export class Engine {
     if (this.s.mode !== "idle") return null;
     const from = effective(id, this.s.overrides, this.s.custom);
     const copy = toCustom(from, `mine-${Date.now().toString(36)}`);
-    this.set({ custom: [...this.s.custom, copy], strategyId: copy.id });
+    this.set({ custom: [...this.s.custom, copy], strategyId: copy.id, strategyIds: [copy.id] });
     this.save();
     return copy.id;
   }
@@ -483,7 +496,7 @@ export class Engine {
     return this.calls.length < CALL_LIMIT;
   }
 
-  private async buy(spec: ContractSpec, stake: number, by: "bot" | "you", symbol: string = this.s.symbol) {
+  private async buy(spec: ContractSpec, stake: number, by: "bot" | "you", symbol: string = this.s.symbol, laneKey?: string) {
     const sock = this.trade;
     const account = this.s.account;
     if (!sock?.isOpen || !account) throw new DerivError("Your Deriv account is not connected right now.");
@@ -501,7 +514,7 @@ export class Engine {
     // Buy by proposal id, with a ceiling price, and never send it twice.
     const b = (await sock.request({ buy: prop.id, price: prop.ask_price })).buy as { contract_id: number; buy_price: number; payout: number; balance_after: number };
     this.open.set(b.contract_id, {
-      stake: num(b.buy_price), by, symbol, at: Date.now(),
+      stake: num(b.buy_price), by, symbol, lane: laneKey, at: Date.now(),
       watchdog: setTimeout(() => this.unsettled(b.contract_id), (spec.ticks * 2 + 40) * 1000),
     });
     const row: Trade = {
@@ -548,29 +561,32 @@ export class Engine {
     );
     this.set({ trades });
     const t = trades.find((x) => x.id === c.contract_id);
-    this.log(profit > 0 ? "win" : "loss", `${t ? this.label(t) : "Trade"}${this.s.lanes.length > 1 ? ` on ${this.nameOf(mine.symbol)}` : ""} ${profit > 0 ? "won" : "lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}.`);
-    const lane = mine.by === "bot" ? this.s.lanes.find((l) => l.symbol === mine.symbol) : undefined;
+    const wl = this.s.lanes.find((l) => l.key === mine.lane);
+    const wh = wl ? this.laneLabel(wl) : "";
+    this.log(profit > 0 ? "win" : "loss", `${t ? this.label(t) : "Trade"}${wh ? ` on ${wh}` : ""} ${profit > 0 ? "won" : "lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}.`);
+    const lane = mine.by === "bot" ? this.s.lanes.find((l) => l.key === mine.lane) : undefined;
     if (!lane) return;
+    this.tell(`settled:${c.contract_id}`, `Trade ${profit > 0 ? "won" : "lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}`, `${t ? this.label(t) : "Trade"} on ${this.nameOf(mine.symbol)} · stake ${mine.stake.toFixed(2)}`, false, profit > 0 ? "win" : "loss");
     const rule = this.s.runRisk ?? this.s.risk;
     const session = afterTrade(lane.session, rule, mine.stake, profit);
-    this.patchLane(lane.symbol, { session, inFlight: false, recovering: isRecovering(session, rule) && lane.recovering, ...this.chainStep(lane, session, rule) });
+    this.patchLane(lane.key, { session, inFlight: false, recovering: isRecovering(session, rule) && lane.recovering, ...this.chainStep(lane, session, rule) });
     if (rule.panicPct && this.startBalance > 0 && (this.s.account?.balance ?? this.startBalance) <= this.startBalance * (1 - rule.panicPct / 100)) {
       return this.stopBot(`Panic stop: the balance fell ${rule.panicPct}% below where it started.`, true);
     }
     // Chase: a market that just lost rests for a while.
-    if ((rule.style ?? "flow") === "chase" && profit <= 0) this.patchLane(lane.symbol, { rest: Math.max(1, rule.chaseRest ?? 20) });
+    if ((rule.style ?? "flow") === "chase" && profit <= 0) this.patchLane(lane.key, { rest: Math.max(1, rule.chaseRest ?? 20) });
     // Hit and run: once this market's run is in profit, get out and wait for the next entry.
     if ((rule.style ?? "flow") === "hitrun" && lane.armed && session.pnl > lane.cycleStart) {
-      this.patchLane(lane.symbol, { armed: false, recovering: false, watch: newWatch(), sig: true });
-      this.log("win", `In profit${this.s.lanes.length > 1 ? ` on ${this.nameOf(lane.symbol)}` : ""}: out of the market. Waiting for the next entry.`);
+      this.patchLane(lane.key, { armed: false, recovering: false, watch: newWatch(), sig: true });
+      this.log("win", `In profit${this.laneLabel(lane) ? ` on ${this.laneLabel(lane)}` : ""}: out of the market. Waiting for the next entry.`);
     }
     // The profit, loss and runs limits cover every market together.
     const why = limitReason(this.total(this.s.lanes), rule);
     if (why) return this.stopBot(why, true);
     const laneWhy = laneReason(session, rule, this.s.account?.balance ?? 0);
     if (laneWhy) {
-      this.patchLane(lane.symbol, { stopped: laneWhy });
-      this.log("warn", `${this.nameOf(lane.symbol)} stopped: ${laneWhy}`);
+      this.patchLane(lane.key, { stopped: laneWhy });
+      this.log("warn", `${this.laneLabel(lane) || this.nameOf(lane.symbol)} stopped: ${laneWhy}`);
       if (this.s.lanes.every((l) => l.stopped)) this.stopBot(laneWhy, true);
     }
   }
@@ -581,17 +597,17 @@ export class Engine {
     if (!ids.length) return lane.chainIdx >= 0 ? { chainIdx: -1, watch: newWatch() } : {};
     const after = Math.max(1, rule.chainAfter ?? 1);
     if (lane.chainIdx >= 0 && session.pnl >= lane.chainBase) {
-      this.log("win", `Losses won back${this.s.lanes.length > 1 ? ` on ${this.nameOf(lane.symbol)}` : ""}: back to the main strategy.`);
-      this.tell(`chain:${lane.symbol}`, "Back to the main strategy", "The losses are won back, so the bot returned to its first strategy.", false, "win");
+      this.log("win", `Losses won back${this.laneLabel(lane) ? ` on ${this.laneLabel(lane)}` : ""}: back to the main strategy.`);
+      this.tell(`chain:${lane.key}`, "Back to the main strategy", "The losses are won back, so the bot returned to its first strategy.", false, "win");
       return { chainIdx: -1, watch: newWatch(), armed: false };
     }
     if (session.lossStreak >= after) {
       const want = Math.min(ids.length - 1, Math.max(0, Math.floor(session.lossStreak / after) - 1));
       const idx = Math.max(lane.chainIdx, want);
       if (idx !== lane.chainIdx) {
-        const to = effective(ids[idx], this.s.overrides, this.s.custom);
+        const to = chainStrategy(ids[idx], this.s.overrides, this.s.custom);
         this.log("warn", `${session.lossStreak} loss${session.lossStreak > 1 ? "es" : ""} in a row: recovering with ${to.name}.`);
-        this.tell(`chain:${lane.symbol}`, "Recovery strategy on", `${session.lossStreak} losses in a row, so the bot is trading ${to.name} until the losses are won back.`, false, "warn");
+        this.tell(`chain:${lane.key}`, "Recovery strategy on", `${session.lossStreak} losses in a row, so the bot is trading ${to.name} until the losses are won back.`, false, "warn");
         return { chainIdx: idx, chainBase: lane.chainIdx < 0 ? session.streakStart : lane.chainBase, watch: newWatch(), armed: false };
       }
     }
@@ -601,7 +617,7 @@ export class Engine {
   private laneStrategy(lane: Lane) {
     const r = this.s.runRisk ?? this.s.risk;
     const id = lane.chainIdx >= 0 ? r.chainIds?.[lane.chainIdx] : undefined;
-    return id ? effective(id, this.s.overrides, this.s.custom) : this.strategy();
+    return id ? chainStrategy(id, this.s.overrides, this.s.custom) : effective(lane.sid || this.s.strategyId, this.s.overrides, this.s.custom);
   }
 
   // A trade nobody has heard back about: ask Deriv once, then stop and say so.
@@ -616,7 +632,7 @@ export class Engine {
     const mine = this.open.get(id);
     if (!mine) return;
     this.open.delete(id);
-    if (mine.by === "bot") this.patchLane(mine.symbol, { inFlight: false });
+    if (mine.by === "bot") this.patchLane(mine.lane ?? "", { inFlight: false });
     this.log("warn", `Not sure how trade ${id} ended. Check Deriv before trusting these numbers.`);
     if (this.s.mode !== "idle") this.stopBot("A trade's result never arrived, so the bot stopped to be safe.", true);
   }
@@ -625,6 +641,19 @@ export class Engine {
   private nameOf = (symbol: string) => this.s.markets.find((x) => x.symbol === symbol)?.name ?? symbol;
   private marketName = () => this.nameOf(this.s.symbol);
 
+  // One lane for every strategy chosen and every market it trades.
+  private laneSpecs(): { sid: string; symbol: string }[] {
+    const known = new Set(this.s.markets.map((m) => m.symbol));
+    const valid = new Set(library(this.s.custom, this.hidden()).map((x) => x.id));
+    const ids = (this.s.strategyIds.length ? this.s.strategyIds : [this.s.strategyId]).filter((id) => valid.has(id));
+    const out: { sid: string; symbol: string }[] = [];
+    for (const sid of ids) {
+      const st = effective(sid, this.s.overrides, this.s.custom);
+      const own = st.kind === "custom" ? st.markets.filter((x) => known.has(x)) : [];
+      for (const symbol of own.length ? own : this.s.botMarkets.filter((x) => known.has(x))) if (!out.some((o) => o.sid === sid && o.symbol === symbol)) out.push({ sid, symbol });
+    }
+    return out;
+  }
   // The markets the bot will trade: the strategy's own list, or the ones chosen on screen.
   private botSymbols(): string[] {
     const st = this.strategy();
@@ -650,17 +679,27 @@ export class Engine {
     this.peak = Math.max(this.peak, t.pnl);
     return { ...t, peak: this.peak };
   }
-  private patchLane(symbol: string, patch: Partial<Lane>) {
-    this.setLanes(this.s.lanes.map((l) => (l.symbol === symbol ? { ...l, ...patch } : l)));
+  private patchLane(key: string, patch: Partial<Lane>) {
+    this.setLanes(this.s.lanes.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  }
+  // What tells the lanes apart on screen: the strategy, the market, or both. Empty when there is one lane.
+  private laneLabel(lane: Lane): string {
+    const lanes = this.s.lanes;
+    const manyS = new Set(lanes.map((l) => l.sid)).size > 1;
+    const manyM = new Set(lanes.map((l) => l.symbol)).size > 1;
+    const sName = manyS ? effective(lane.sid, this.s.overrides, this.s.custom).name : "";
+    const mName = manyM ? this.nameOf(lane.symbol) : "";
+    return [sName, mName].filter(Boolean).join(" on ");
   }
 
   async startBot(): Promise<string | null> {
     if (this.s.mode !== "idle") return null;
     if (!this.trade?.isOpen || !this.s.account) return "Your Deriv account is not connected yet.";
-    if (!library(this.s.custom, this.hidden()).some((x) => x.id === this.s.strategyId)) return "Choose or create a strategy first.";
+    const todo = this.laneSpecs();
+    if (!todo.length) return "Choose or create a strategy first.";
     const problem = riskProblem(this.s.risk, this.s.account.balance);
     if (problem) return problem;
-    const symbols = this.botSymbols();
+    const symbols = [...new Set(todo.map((x) => x.symbol))];
     if (!symbols.length) return "Choose a market first.";
     this.extraFeeds = symbols;
     await this.syncFeeds(false);
@@ -671,8 +710,8 @@ export class Engine {
     }
     this.prevChecks = {};
     const run = resolveRisk(this.s.risk, this.s.account.balance);
-    const lanes: Lane[] = symbols.map((symbol) => ({
-      symbol, name: this.nameOf(symbol), armed: false, recovering: false, inFlight: false,
+    const lanes: Lane[] = todo.map(({ sid, symbol }) => ({
+      key: `${sid}|${symbol}`, sid, symbol, name: this.nameOf(symbol), armed: false, recovering: false, inFlight: false,
       watch: newWatch(), session: newSession(run), stopped: null, lastActed: 0, ok: false, met: 0, of: 1,
       sig: false, cycleStart: 0, since: 9999, chainIdx: -1, chainBase: 0, burst: 0, rest: 0, drought: 0,
     }));
@@ -680,8 +719,9 @@ export class Engine {
     this.startBalance = this.s.account.balance;
     this.set({ mode: "waiting", runRisk: run, changes: [], paused: false });
     this.setLanes(lanes);
-    const st = this.strategy();
-    this.log("info", `Bot started on ${symbols.length > 1 ? `${symbols.length} markets` : this.marketName()} with ${st.name} (${this.s.kind === "real" ? "REAL money" : "demo"}).`);
+    const sids = [...new Set(todo.map((x) => x.sid))];
+    const what = sids.length > 1 ? `${sids.length} strategies` : this.strategy().name;
+    this.log("info", `Bot started on ${symbols.length > 1 ? `${symbols.length} markets` : this.marketName()} with ${what} (${this.s.kind === "real" ? "REAL money" : "demo"}).`);
     void this.keepAwake();
     for (const symbol of symbols) this.thinkLane(symbol, this.lastTickAt);
     return null;
@@ -721,13 +761,14 @@ export class Engine {
   // Which rules held on the last tick of each market, to notice when one flips.
   private prevChecks: Record<string, Record<string, { ok: boolean; value: string }>> = {};
 
-  private noteChanges(symbol: string, checks: { label: string; ok: boolean; value: string }[]) {
+  private noteChanges(key: string, checks: { label: string; ok: boolean; value: string }[]) {
     const now: Record<string, { ok: boolean; value: string }> = {};
     for (const c of checks) now[c.label] = { ok: c.ok, value: c.value };
-    const before = this.prevChecks[symbol];
-    this.prevChecks[symbol] = now;
+    const before = this.prevChecks[key];
+    this.prevChecks[key] = now;
     if (!before) return;
-    const where = this.s.lanes.length > 1 ? `${this.nameOf(symbol)}: ` : "";
+    const wlane = this.s.lanes.find((l) => l.key === key);
+    const where = wlane && this.laneLabel(wlane) ? `${this.laneLabel(wlane)}: ` : "";
     const lines: Line[] = [];
     for (const c of checks) {
       const was = before[c.label];
@@ -737,9 +778,9 @@ export class Engine {
     }
     if (!lines.length) return;
     this.set({ changes: [...lines, ...this.s.changes].slice(0, 60) });
-    const lane = this.s.lanes.find((l) => l.symbol === symbol);
+    const lane = wlane;
     if (lane?.armed && lines.some((l) => l.tone === "warn")) {
-      this.tell(`changed:${symbol}`, "A rule changed while the bot is in the market", lines.find((l) => l.tone === "warn")!.text, false, "warn");
+      this.tell(`changed:${key}`, "A rule changed while the bot is in the market", lines.find((l) => l.tone === "warn")!.text, false, "warn");
     }
   }
 
@@ -757,22 +798,26 @@ export class Engine {
 
   // Looks at one market on each of its ticks, and trades when the rules say so.
   private thinkLane(symbol: string, epoch: number) {
+    for (const l of this.s.lanes.filter((x) => x.symbol === symbol)) this.thinkOne(l.key, epoch);
+  }
+  private thinkOne(key: string, epoch: number) {
     if (this.s.mode === "idle") return;
-    const lane = this.s.lanes.find((l) => l.symbol === symbol);
+    const lane = this.s.lanes.find((l) => l.key === key);
+    const symbol = lane?.symbol ?? "";
     const feed = this.s.feeds[symbol];
     if (!lane || !feed || lane.stopped) return;
     const st = this.laneStrategy(lane);
     const ev = evaluate(st, feed.digits, feed.quotes);
-    this.noteChanges(symbol, ev.checks);
+    this.noteChanges(key, ev.checks);
     const rule = this.s.runRisk ?? this.s.risk;
     const style = rule.style ?? "flow";
     const seen = { ok: ev.ready, met: ev.met, of: ev.of, since: lane.inFlight ? 0 : lane.since + 1, rest: Math.max(0, lane.rest - 1), drought: ev.ready ? lane.drought : lane.drought + 1 };
-    if (lane.inFlight || lane.lastActed === epoch) return this.patchLane(symbol, seen);
+    if (lane.inFlight || lane.lastActed === epoch) return this.patchLane(key, seen);
     // Outside the trading hours, or paused: watch, but place nothing new.
-    if (this.s.paused) return this.patchLane(symbol, seen);
+    if (this.s.paused) return this.patchLane(key, seen);
     const recovering = isRecovering(lane.session, rule);
-    const name = this.nameOf(symbol);
-    const where = this.s.lanes.length > 1 ? ` on ${name}` : "";
+    const name = this.laneLabel(lane) || this.nameOf(symbol);
+    const where = this.laneLabel(lane) ? ` on ${this.laneLabel(lane)}` : "";
     const gap = style === "pulse" ? Math.max(rule.cooldown ?? 0, (rule.pulseEvery ?? 5) - 1) : (rule.cooldown ?? 0);
     const hourAgo = Date.now() - 3_600_000;
     const hourFull = (rule.perHour ?? 0) > 0 && this.s.trades.filter((t) => t.by === "bot" && t.at > hourAgo).length >= (rule.perHour ?? 0);
@@ -784,17 +829,17 @@ export class Engine {
       // The hunter only strikes when the signal returns after a long drought.
       const edge = sig.fire && !lane.sig && (style !== "hunter" || lane.drought >= (rule.huntWait ?? 30));
       const owed = recovering && waited; // a run of losses is finished first, like in flow
-      this.patchLane(symbol, { ...seen, watch: sig.watch, armed: false, recovering, sig: sig.fire, ...(sig.fire && edge ? { drought: 0 } : {}) });
+      this.patchLane(key, { ...seen, watch: sig.watch, armed: false, recovering, sig: sig.fire, ...(sig.fire && edge ? { drought: 0 } : {}) });
       if (style === "watch") {
         if (edge) {
           this.log("info", `Signal found${where}: every rule holds. (Watch only, so nothing is traded.)`);
-          this.tell(`signal:${symbol}`, `Signal on ${name}`, `${st.name}: the rules are met right now.`, false, "signal");
+          this.tell(`signal:${key}`, `Signal on ${name}`, `${st.name}: the rules are met right now.`, false, "signal");
         }
         return;
       }
       if ((edge && waited) || owed) {
         this.log("info", owed && !edge ? `Recovering${where}: one more trade.` : `Signal found${where}. One trade.`);
-        void this.botTrade(symbol, epoch);
+        void this.botTrade(key, epoch);
       }
       return;
     }
@@ -802,29 +847,29 @@ export class Engine {
     // Hit and run, just after getting out: the signal must go away and come back before it goes in again.
     if (style === "hitrun" && !lane.armed && lane.sig) {
       const probe = decide(st, ev, lane.watch, feed.digits, false, false).fire;
-      this.patchLane(symbol, { ...seen, sig: probe });
+      this.patchLane(key, { ...seen, sig: probe });
       if (probe) return;
     }
     // Flow and hit and run: enter, then keep trading while the rules hold.
     const d = decide(st, ev, lane.watch, feed.digits, lane.armed, recovering);
-    this.patchLane(symbol, { ...seen, watch: d.watch, armed: d.armed, recovering: d.recovering, ...(d.started ? { cycleStart: lane.session.pnl } : {}) });
+    this.patchLane(key, { ...seen, watch: d.watch, armed: d.armed, recovering: d.recovering, ...(d.started ? { cycleStart: lane.session.pnl } : {}) });
     if (d.recovering && !lane.recovering) {
       this.log("warn", `The rules no longer hold${where}, but the bot is behind, so it keeps trading until it is back to even, then leaves.`);
     }
     if (d.lost && lane.armed) {
       this.log("info", lane.recovering ? `Back to even${where}. The rules no longer hold, so the bot left the market.` : `The rules no longer hold${where}, so the bot left the market and is waiting again.`);
-      this.tell(`left:${symbol}`, "The bot left the market", `${name}: the rules no longer hold, so it is waiting for them to come back.`, false, "leave");
+      this.tell(`left:${key}`, "The bot left the market", `${name}: the rules no longer hold, so it is waiting for them to come back.`, false, "leave");
     }
     if (d.started) {
       this.log("info", `Entry found${where}: every rule holds. ${style === "hitrun" ? "Trading until it is in profit, then out." : "Trading, and it keeps going until a rule breaks or a stop limit is reached."}`);
-      this.tell(`entered:${symbol}`, `Bot entered ${name}`, `${st.name}: all rules hold. It is trading now.`, false, "enter");
+      this.tell(`entered:${key}`, `Bot entered ${name}`, `${st.name}: all rules hold. It is trading now.`, false, "enter");
     }
     if (d.fire && waited) {
       if (style === "burst") {
         const n = Math.max(1, rule.burstN ?? 3);
-        this.patchLane(symbol, lane.burst + 1 >= n ? { burst: 0, rest: Math.max(1, rule.burstRest ?? 10) } : { burst: lane.burst + 1 });
+        this.patchLane(key, lane.burst + 1 >= n ? { burst: 0, rest: Math.max(1, rule.burstRest ?? 10) } : { burst: lane.burst + 1 });
       }
-      void this.botTrade(symbol, epoch);
+      void this.botTrade(key, epoch);
     }
   }
 
@@ -845,9 +890,10 @@ export class Engine {
     }
   }
 
-  private async botTrade(symbol: string, epoch: number) {
-    const lane = this.s.lanes.find((l) => l.symbol === symbol);
+  private async botTrade(key: string, epoch: number) {
+    const lane = this.s.lanes.find((l) => l.key === key);
     if (!lane || lane.stopped) return;
+    const symbol = lane.symbol;
     const rule = this.s.runRisk ?? this.s.risk;
     const base = this.mirrored(this.laneStrategy(lane).contract, rule);
     // After a loss, some traders switch to a safer contract until the next win.
@@ -855,12 +901,13 @@ export class Engine {
       rule.recoveryOn && lane.session.lossStreak > 0 && rule.recoveryType
         ? { type: rule.recoveryType, barrier: rule.recoveryType === "DIGITEVEN" || rule.recoveryType === "DIGITODD" ? undefined : (rule.recoveryDigit ?? 3), ticks: base.ticks }
         : base;
-    this.patchLane(symbol, { inFlight: true, lastActed: epoch, since: 0 });
+    this.patchLane(key, { inFlight: true, lastActed: epoch, since: 0 });
     try {
-      const row = await this.buy(spec, lane.session.nextStake, "bot", symbol);
+      const row = await this.buy(spec, lane.session.nextStake, "bot", symbol, key);
       this.log("info", `Bot bought ${this.label(row)} for ${row.stake.toFixed(2)} on ${this.nameOf(symbol)}.`);
+      this.tell(`bought:${row.id}`, `Trade placed: ${this.label(row)}`, `${this.nameOf(symbol)} · stake ${row.stake.toFixed(2)}${this.laneLabel(lane) ? ` · ${this.laneLabel(lane)}` : ""}`, false, "bought");
     } catch (e) {
-      this.patchLane(symbol, { inFlight: false });
+      this.patchLane(key, { inFlight: false });
       const slow = e instanceof DerivError && e.code === "Slow";
       this.log("warn", e instanceof Error ? e.message : "A trade did not go through.");
       // Lost line in the middle of a buy: we cannot know if it went through.
