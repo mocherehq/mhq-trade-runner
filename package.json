@@ -1,0 +1,6 @@
+{
+  "name": "mhq-trade-runner",
+  "private": true,
+  "type": "module",
+  "description": "The cloud runner for MHQ Automates Trading. It holds no keys."
+}

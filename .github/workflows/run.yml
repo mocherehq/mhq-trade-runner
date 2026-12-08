@@ -1,0 +1,33 @@
+name: Cloud run
+
+# Started by MHQ Automates for one trading run. It proves who it is to MHQ with
+# GitHub's own identity token, so this repository holds no password or key.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "The run to carry out"
+        required: true
+
+concurrency:
+  group: run-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Trade
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          MHQ_BASE: https://mhqautomates.site
+        run: node --import ./loader.mjs start.ts

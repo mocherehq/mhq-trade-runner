@@ -1,0 +1,36 @@
+name: Watch
+
+# Every five minutes: tells MHQ to check that every cloud run is alive (and to
+# restart one that went quiet). Once a month it also makes an empty commit,
+# because GitHub switches timers off in a quiet public repository.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ask MHQ to check the runs
+        env:
+          BASE: https://mhqautomates.site
+        run: |
+          TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$BASE" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).value))')
+          curl -sS -m 60 -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE/api/trade/cloud/watch"
+      - name: Keep this repository active
+        run: |
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          if [ $((NOW - LAST)) -gt 2592000 ]; then
+            git config user.name "mhq-runner"
+            git config user.email "runner@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the timer awake"
+            git push
+          fi
