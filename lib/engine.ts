@@ -141,7 +141,8 @@ export class Engine {
     this.pub.start();
     void this.getRate();
     if (this.setup.demo) this.connectTrade("demo");
-    this.scanTimer = setInterval(() => void this.scan(), 45000);
+    // The market scan is for the screen (which market fits). A cloud run does not need it.
+    if (!this.host.cloud) this.scanTimer = setInterval(() => void this.scan(), 45000);
     this.timer = setInterval(() => this.set({ latency: Math.max(this.pub?.latency ?? 0, this.trade?.latency ?? 0) }), 5000);
   }
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -229,7 +230,7 @@ export class Engine {
     }
     if (!this.s.markets.some((x) => x.symbol === this.s.symbol)) this.set({ symbol: this.s.markets[0].symbol });
     await this.syncFeeds(true);
-    void this.scan();
+    if (!this.host.cloud) void this.scan();
   }
 
   private async history(symbol: string) {
