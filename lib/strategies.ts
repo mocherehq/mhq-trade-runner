@@ -50,6 +50,7 @@ export type SequenceRule = {
 // ---- strategies the owner builds. Any rules, any contract, any markets.
 export type Op = "<" | "<=" | ">" | ">=" | "==" | "!=";
 export type LastTest = "gt" | "gte" | "lt" | "lte" | "eq" | "neq" | "even" | "odd" | "between" | "outside";
+export type LastStat = "sum" | "avg" | "max" | "min" | "range" | "even" | "odd";
 export type Pattern = "same" | "rising" | "falling" | "up-or-level" | "down-or-level" | "alternating" | "all-different";
 export type Cond =
   | { t: "digitPct"; digit: number; op: Op; value: number } // a digit's share of the last 1000 ticks
@@ -74,7 +75,10 @@ export type Cond =
   | { t: "count"; digit: number; window: number; op: Op; value: number } // times this digit came in the last `window` ticks
   | { t: "recent"; side: "over" | "under" | "even" | "odd" | "match" | "differ"; n: number; window: number; op: Op; value: number } // winning share in just the last `window` ticks
   | { t: "priceChange"; k: number; op: Op; value: number } // how far the price moved over the last k ticks (up is positive)
-  | { t: "priceAvg"; k: number; dir: "above" | "below" }; // the price is above or below its average of the last k ticks
+  | { t: "priceAvg"; k: number; dir: "above" | "below" }
+  | { t: "lastStat"; k: number; stat: LastStat; op: Op; value: number } // a number worked out from the last k digits
+  | { t: "lastCount"; k: number; test: LastTest; a: number; b: number; op: Op; n: number } // how many of the last k digits pass a test
+  | { t: "lastCompare"; x: number; y: number; op: Op }; // the digit x ticks ago against the digit y ticks ago (0 = latest) // the price is above or below its average of the last k ticks
 
 export type CustomEntry = Entry | { kind: "now" };
 
@@ -417,8 +421,9 @@ export function scanLabel(ev: Evaluation): "ready" | "close" | "far" {
 
 // ---- reading a market against a strategy the owner built
 const OPS: Record<Op, (a: number, b: number) => boolean> = { "<": (a, b) => a < b, "<=": (a, b) => a <= b, ">": (a, b) => a > b, ">=": (a, b) => a >= b, "==": (a, b) => Math.abs(a - b) < 1e-9, "!=": (a, b) => Math.abs(a - b) >= 1e-9 };
-export const OP_WORDS: Record<Op, string> = { "<": "below", "<=": "at most", ">": "above", ">=": "at least", "==": "exactly", "!=": "anything but" };
-const TEST_WORDS: Record<LastTest, string> = { gt: "above", gte: "at least", lt: "below", lte: "at most", eq: "exactly", neq: "not", even: "even", odd: "odd", between: "between", outside: "outside" };
+export const OP_WORDS: Record<Op, string> = { "<": "< less than", "<=": "≤ less than or equal to", ">": "> greater than", ">=": "≥ greater than or equal to", "==": "= equal to", "!=": "≠ not equal to" };
+export const TEST_WORDS: Record<LastTest, string> = { gt: "> greater than", gte: "≥ greater than or equal to", lt: "< less than", lte: "≤ less than or equal to", eq: "= equal to", neq: "≠ not equal to", even: "even", odd: "odd", between: "between", outside: "outside" };
+export const STAT_WORDS: Record<LastStat, string> = { sum: "The sum", avg: "The average", max: "The highest", min: "The lowest", range: "The spread (highest minus lowest)", even: "The number of even digits", odd: "The number of odd digits" };
 const PATTERN_WORDS: Record<Pattern, string> = { same: "the same digit", rising: "going up each time", falling: "going down each time", "up-or-level": "never going down", "down-or-level": "never going up", alternating: "swapping even and odd each time", "all-different": "all different" };
 const SIDE_WORDS = { over: "Over", under: "Under", even: "Even", odd: "Odd", match: "Matches", differ: "Differs" } as const;
 
@@ -450,6 +455,9 @@ export function condLabel(c: Cond): string {
     case "recent": return `${SIDE_WORDS[c.side]}${c.side === "even" || c.side === "odd" ? "" : ` ${c.n}`} share in the last ${c.window} ticks is ${OP_WORDS[c.op]} ${c.value}%`;
     case "priceChange": return `Price moved ${OP_WORDS[c.op]} ${c.value} over the last ${c.k} ticks`;
     case "priceAvg": return `Price is ${c.dir} its average of the last ${c.k} ticks`;
+    case "lastStat": return `${STAT_WORDS[c.stat]} of the last ${c.k} digits is ${OP_WORDS[c.op]} ${c.value}`;
+    case "lastCount": return `How many of the last ${c.k} digits are ${c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_WORDS[c.test]} ${c.a} and ${c.b}` : `${TEST_WORDS[c.test]} ${c.a}`}: ${OP_WORDS[c.op]} ${c.n}`;
+    case "lastCompare": return `Digit ${c.x === 0 ? "now" : `${c.x} tick${c.x > 1 ? "s" : ""} ago`} is ${OP_WORDS[c.op]} digit ${c.y === 0 ? "now" : `${c.y} tick${c.y > 1 ? "s" : ""} ago`}`;
   }
 }
 
@@ -559,6 +567,25 @@ function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: re
       const move = tail[tail.length - 1] - tail[0];
       return { label, ok: OPS[c.op](move, c.value), value: move.toFixed(3) };
     }
+    case "lastStat": {
+      const t = digits.slice(-c.k);
+      if (t.length < c.k) return { label, ok: false, value: "waiting for ticks" };
+      const v = c.stat === "sum" ? t.reduce((n, d) => n + d, 0) : c.stat === "avg" ? t.reduce((n, d) => n + d, 0) / t.length : c.stat === "max" ? Math.max(...t) : c.stat === "min" ? Math.min(...t) : c.stat === "range" ? Math.max(...t) - Math.min(...t) : c.stat === "even" ? t.filter((d) => d % 2 === 0).length : t.filter((d) => d % 2 === 1).length;
+      return { label, ok: OPS[c.op](v, c.value), value: f1(v) };
+    }
+    case "lastCount": {
+      const t = digits.slice(-c.k);
+      if (t.length < c.k) return { label, ok: false, value: "waiting for ticks" };
+      const lo = Math.min(c.a, c.b), hi = Math.max(c.a, c.b);
+      const pass = (d: number) => c.test === "gt" ? d > c.a : c.test === "gte" ? d >= c.a : c.test === "lt" ? d < c.a : c.test === "lte" ? d <= c.a : c.test === "eq" ? d === c.a : c.test === "neq" ? d !== c.a : c.test === "even" ? d % 2 === 0 : c.test === "odd" ? d % 2 === 1 : c.test === "between" ? d >= lo && d <= hi : d < lo || d > hi;
+      const n = t.filter(pass).length;
+      return { label, ok: OPS[c.op](n, c.n), value: `${n} of ${c.k}` };
+    }
+    case "lastCompare": {
+      const x = digits[digits.length - 1 - c.x], y = digits[digits.length - 1 - c.y];
+      if (x === undefined || y === undefined) return { label, ok: false, value: "waiting for ticks" };
+      return { label, ok: OPS[c.op](x, y), value: `${x} vs ${y}` };
+    }
     case "priceAvg": {
       const tail = quotes.slice(-c.k);
       if (tail.length < c.k) return { label, ok: false, value: "waiting for ticks" };
@@ -569,7 +596,7 @@ function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: re
   }
 }
 
-const needsStats = (c: Cond) => !["last", "trend", "pattern", "lastIs", "since", "count", "recent", "priceChange", "priceAvg"].includes(c.t);
+const needsStats = (c: Cond) => !["last", "trend", "pattern", "lastIs", "since", "count", "recent", "priceChange", "priceAvg", "lastStat", "lastCount", "lastCompare"].includes(c.t);
 
 export function evaluateCustom(st: Custom, digits: readonly number[], quotes: readonly number[] = []): Evaluation {
   const s = digitStats(digits);
@@ -640,6 +667,9 @@ export const newCond = (t: Cond["t"]): Cond => {
     case "recent": return { t, side: "over", n: 2, window: 50, op: ">=", value: 75 };
     case "priceChange": return { t, k: 5, op: ">=", value: 0.5 };
     case "priceAvg": return { t, k: 20, dir: "above" };
+    case "lastStat": return { t, k: 3, stat: "avg", op: "<=", value: 5 };
+    case "lastCount": return { t, k: 5, test: "gte", a: 5, b: 9, op: ">=", n: 3 };
+    case "lastCompare": return { t, x: 0, y: 1, op: ">=" };
   }
 };
 
@@ -667,6 +697,9 @@ export const COND_NAMES: Record<Cond["t"], string> = {
   recent: "Winning share over only the last few ticks",
   priceChange: "How far the price moved over a few ticks",
   priceAvg: "Price above or below its recent average",
+  lastStat: "A number from the last few digits (sum, average, highest…)",
+  lastCount: "How many of the last few digits pass a test",
+  lastCompare: "One recent digit against another",
 };
 
 export const emptyCustom = (id: string): Custom => ({

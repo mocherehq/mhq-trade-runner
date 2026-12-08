@@ -37,10 +37,12 @@ export type CloudState = {
   active: { idx: number; carry: number; startedAt: number } | null; // carry: profit already made in this session by an earlier runner
   finished: string | null; // why the whole run is over
   sessionsRun: number;
+  staked?: number; // money staked in finished sessions
+  paid?: number; // money paid back in finished sessions
 };
 
 export const newCloudState = (now = new Date()): CloudState => ({
-  day: dayNairobi(now), done: [], todayPnl: 0, totalPnl: 0, trades: 0, wins: 0, losses: 0, closedDay: false, active: null, finished: null, sessionsRun: 0,
+  day: dayNairobi(now), done: [], todayPnl: 0, totalPnl: 0, trades: 0, wins: 0, losses: 0, closedDay: false, active: null, finished: null, sessionsRun: 0, staked: 0, paid: 0,
 });
 
 export const DEFAULT_PLAN: CloudPlan = { kind: "demo", hours: 6, sessions: [], repeatDays: true, dailyGoal: 0, dailyLoss: 0 };
@@ -147,6 +149,8 @@ export class CloudController {
       st.trades += session.trades;
       st.wins += session.wins;
       st.losses += session.losses;
+      st.staked = round2((st.staked ?? 0) + session.totalStake);
+      st.paid = round2((st.paid ?? 0) + session.totalPayout);
     }
     if (this.handingOver) {
       // Handed to the next runner: remember what this session made so far.
