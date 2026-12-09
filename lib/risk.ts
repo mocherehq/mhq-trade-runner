@@ -43,6 +43,7 @@ export type Risk = {
   chainOn?: boolean;
   chainIds?: string[];
   chainAfter?: number;
+  chainMode?: "any" | "steps"; // any (default): the first recovery strategy to show an entry trades. steps: one after another.
   trailOn?: boolean; // keep the profit once the target is reached: stop only when it falls back by `trailGive`
   trailGive?: number;
   winStreakStop?: number; // stop a market after this many wins in a row (0 = off)
@@ -101,14 +102,14 @@ export const newSession = (risk: Risk): Session => ({
 
 export function riskProblem(input: Risk, balance: number): string | null {
   for (const [v, u, what] of [[input.stake, input.stakeUnit, "stake"], [input.takeProfit, input.takeProfitUnit, "take profit"], [input.stopLoss, input.stopLossUnit, "stop loss"]] as const) {
-    if (u === "pct" && !(v > 0 && v <= 100)) return `The ${what} must be between 0 and 100 percent.`;
+    if (u === "pct" && !(v >= 0 && v <= 100 && (what === "stake" ? v > 0 : true))) return `The ${what} must be between 0 and 100 percent.`;
   }
   const r = resolveRisk(input, balance);
   if (!(r.stake >= 0.35)) return "The stake must be at least 0.35.";
   if (!(r.martingale >= 1 && r.martingale <= 10)) return "Martingale must be between 1 (off) and 10.";
   if (r.maxStake > 0 && !(r.maxStake >= r.stake)) return "The largest stake must be at least the first stake, or switch it off.";
-  if (!(r.takeProfit > 0)) return "Set a take profit.";
-  if (!(r.stopLoss > 0)) return "Set a stop loss.";
+  if (!(r.takeProfit >= 0)) return "The take profit must be a number, or switch it off.";
+  if (!(r.stopLoss >= 0)) return "The stop loss must be a number, or switch it off.";
   if (!(r.runs >= 0)) return "Most runs must be a number, or switch it off.";
   if (r.cooldown !== undefined && !(r.cooldown >= 0 && r.cooldown <= 600)) return "Wait between trades must be between 0 and 600 ticks.";
   for (const [v, what] of [[r.chainAfter, "Switch after"], [r.winStreakStop, "Wins in a row"], [r.perHour, "Trades per hour"], [r.burstN, "Burst size"], [r.burstRest, "Burst rest"], [r.pulseEvery, "Pulse gap"], [r.huntWait, "Hunter wait"], [r.chaseRest, "Chase rest"], [r.resetAfter, "Reset after"], [r.compoundStep, "Compound step"], [r.compoundPct, "Compound percent"], [r.trailGive, "Trailing give-back"]] as const) {

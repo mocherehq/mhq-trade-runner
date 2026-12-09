@@ -34,6 +34,7 @@ export type Lane = {
   since: number; // ticks since the last trade, for the wait between trades
   chainIdx: number; // -1 = the main strategy; otherwise which recovery strategy it is trading
   chainBase: number; // the profit to win back before returning to the main strategy
+  pool: Record<string, { watch: Watch; sig: boolean }>; // recovery "any of them": each strategy's own entry watch
   burst: number; // trades done in the current burst
   rest: number; // ticks of rest left after a burst or (chase) a loss
   drought: number; // hunter: ticks since the signal was last on
@@ -594,12 +595,27 @@ export class Engine {
   // Recovery with other strategies: which strategy this market trades next.
   private chainStep(lane: Lane, session: Session, rule: Risk): Partial<Lane> {
     const ids = rule.chainOn ? (rule.chainIds ?? []).filter((id) => id) : [];
-    if (!ids.length) return lane.chainIdx >= 0 ? { chainIdx: -1, watch: newWatch() } : {};
+    if (!ids.length) return lane.chainIdx >= 0 ? { chainIdx: -1, watch: newWatch(), pool: {} } : {};
+    if (rule.chainMode !== "steps") {
+      // Any of the chosen strategies: the first one to show an entry is the one traded. No order.
+      if (lane.chainIdx >= 0 && session.pnl >= lane.chainBase) {
+        this.log("win", `Losses won back${this.laneLabel(lane) ? ` on ${this.laneLabel(lane)}` : ""}: back to the main strategy.`);
+        this.tell(`chain:${lane.key}`, "Back to the main strategy", "The losses are won back, so the bot returned to its first strategy.", false, "win");
+        return { chainIdx: -1, watch: newWatch(), armed: false, pool: {} };
+      }
+      if (lane.chainIdx < 0 && session.lossStreak >= Math.max(1, rule.chainAfter ?? 1)) {
+        const names = ids.map((id) => chainStrategy(id, this.s.overrides, this.s.custom).name).join(", ");
+        this.log("warn", `${session.lossStreak} loss${session.lossStreak > 1 ? "es" : ""} in a row: recovering with whichever of these shows an entry first: ${names}.`);
+        this.tell(`chain:${lane.key}`, "Recovery on", `${session.lossStreak} losses in a row. The bot trades whichever recovery strategy shows an entry first (${names}) until the losses are won back.`, false, "warn");
+        return { chainIdx: 0, chainBase: session.streakStart, watch: newWatch(), armed: false, pool: {} };
+      }
+      return {};
+    }
     const after = Math.max(1, rule.chainAfter ?? 1);
     if (lane.chainIdx >= 0 && session.pnl >= lane.chainBase) {
       this.log("win", `Losses won back${this.laneLabel(lane) ? ` on ${this.laneLabel(lane)}` : ""}: back to the main strategy.`);
       this.tell(`chain:${lane.key}`, "Back to the main strategy", "The losses are won back, so the bot returned to its first strategy.", false, "win");
-      return { chainIdx: -1, watch: newWatch(), armed: false };
+      return { chainIdx: -1, watch: newWatch(), armed: false, pool: {} };
     }
     if (session.lossStreak >= after) {
       const want = Math.min(ids.length - 1, Math.max(0, Math.floor(session.lossStreak / after) - 1));
@@ -616,7 +632,7 @@ export class Engine {
   // The strategy a market is trading right now.
   private laneStrategy(lane: Lane) {
     const r = this.s.runRisk ?? this.s.risk;
-    const id = lane.chainIdx >= 0 ? r.chainIds?.[lane.chainIdx] : undefined;
+    const id = lane.chainIdx >= 0 ? (r.chainMode !== "steps" ? r.chainIds?.[0] : r.chainIds?.[lane.chainIdx]) : undefined;
     return id ? chainStrategy(id, this.s.overrides, this.s.custom) : effective(lane.sid || this.s.strategyId, this.s.overrides, this.s.custom);
   }
 
@@ -713,7 +729,7 @@ export class Engine {
     const lanes: Lane[] = todo.map(({ sid, symbol }) => ({
       key: `${sid}|${symbol}`, sid, symbol, name: this.nameOf(symbol), armed: false, recovering: false, inFlight: false,
       watch: newWatch(), session: newSession(run), stopped: null, lastActed: 0, ok: false, met: 0, of: 1,
-      sig: false, cycleStart: 0, since: 9999, chainIdx: -1, chainBase: 0, burst: 0, rest: 0, drought: 0,
+      sig: false, cycleStart: 0, since: 9999, chainIdx: -1, chainBase: 0, pool: {}, burst: 0, rest: 0, drought: 0,
     }));
     this.peak = 0;
     this.startBalance = this.s.account.balance;
@@ -823,6 +839,27 @@ export class Engine {
     const hourFull = (rule.perHour ?? 0) > 0 && this.s.trades.filter((t) => t.by === "bot" && t.at > hourAgo).length >= (rule.perHour ?? 0);
     const waited = seen.since > gap && !hourFull && !((style === "burst" || style === "chase") && lane.rest > 0); // N ticks of rest means the (N+1)th tick may trade
 
+    // Recovery with "any of them": every chosen strategy watches the market; the first to show an entry trades.
+    if (lane.chainIdx >= 0 && style !== "watch" && rule.chainMode !== "steps" && rule.chainOn && (rule.chainIds ?? []).length) {
+      const pool = { ...lane.pool };
+      let pick: string | null = null;
+      for (const id of rule.chainIds ?? []) {
+        if (!id) continue;
+        const cs = chainStrategy(id, this.s.overrides, this.s.custom);
+        const cev = evaluate(cs, feed.digits, feed.quotes);
+        const sig = decide(cs, cev, pool[id]?.watch ?? newWatch(), feed.digits, false, false);
+        const always = id.startsWith("rec:");
+        if (!pick && sig.fire && (always || !pool[id]?.sig)) pick = id;
+        pool[id] = { watch: sig.watch, sig: sig.fire };
+      }
+      this.patchLane(key, { ...seen, pool, armed: false, recovering });
+      if (pick && waited) {
+        this.log("info", `Recovery entry${where}: ${chainStrategy(pick, this.s.overrides, this.s.custom).name}. One trade.`);
+        void this.botTrade(key, epoch, pick);
+      }
+      return;
+    }
+
     // Sniper and watch: act once each time the signal shows up, not on every tick.
     if (style === "sniper" || style === "watch" || style === "hunter") {
       const sig = decide(st, ev, lane.watch, feed.digits, false, false);
@@ -890,12 +927,12 @@ export class Engine {
     }
   }
 
-  private async botTrade(key: string, epoch: number) {
+  private async botTrade(key: string, epoch: number, via?: string) {
     const lane = this.s.lanes.find((l) => l.key === key);
     if (!lane || lane.stopped) return;
     const symbol = lane.symbol;
     const rule = this.s.runRisk ?? this.s.risk;
-    const base = this.mirrored(this.laneStrategy(lane).contract, rule);
+    const base = this.mirrored((via ? chainStrategy(via, this.s.overrides, this.s.custom) : this.laneStrategy(lane)).contract, rule);
     // After a loss, some traders switch to a safer contract until the next win.
     const spec: ContractSpec =
       rule.recoveryOn && lane.session.lossStreak > 0 && rule.recoveryType
