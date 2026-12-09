@@ -56,6 +56,9 @@ export async function runRunner(options: Options): Promise<{ ended: string; note
 
   const lines: { at: number; tone: string; text: string }[] = [];
   const sent = new Set<number>();
+  // Notices go to MHQ one after another, so Telegram shows them in the order they happened.
+  let sending: Promise<unknown> = Promise.resolve();
+  const sendInOrder = (n: Notice) => { sending = sending.then(() => api("event", { notice: n })).catch(() => undefined); };
   const host: Host = {
     cloud: true,
     load: () => JSON.stringify(profile),
@@ -69,7 +72,7 @@ export async function runRunner(options: Options): Promise<{ ended: string; note
     },
     rate: async () => null,
     tell(n: Notice) {
-      void api("event", { notice: n }).catch(() => undefined);
+      sendInOrder(n);
     },
     line(tone, text) {
       lines.push({ at: Date.now(), tone, text });

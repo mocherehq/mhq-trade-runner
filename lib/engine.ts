@@ -601,7 +601,10 @@ export class Engine {
       // Told only now, after this trade is counted, so the run total in the notice is right.
       const all = this.total(this.s.lanes);
       const run = { pnl: all.pnl, trades: all.trades, wins: all.wins, losses: all.losses };
-      this.tell(`settled:${c.contract_id}`, `${profit > 0 ? "Won" : "Lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}`, `${t ? this.label(t) : "Trade"} on ${this.nameOf(mine.symbol)}, stake ${mine.stake.toFixed(2)}`, false, profit > 0 ? "win" : "loss", run);
+      this.tell(`settled:${c.contract_id}`, `${profit > 0 ? "Won" : "Lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}`, `${t ? this.label(t) : "Trade"} on ${this.nameOf(mine.symbol)}, stake ${mine.stake.toFixed(2)}`, false, profit > 0 ? "win" : "loss", {
+        run,
+        detail: { label: t ? this.label(t) : undefined, market: this.nameOf(mine.symbol), stake: mine.stake, exit: t?.exit ? String(t.exit) : undefined, entry: t?.entry ? String(t.entry) : undefined, digits: (this.s.feeds[mine.symbol]?.digits ?? []).slice(-3).join(" - ") || undefined, balance: this.s.account?.balance, lossStreak: session.lossStreak, maxLossStreak: rule.maxLossStreak > 0 ? rule.maxLossStreak : undefined, goal: rule.takeProfit > 0 ? rule.takeProfit : undefined, account: this.s.kind },
+      });
     }
     if (rule.panicPct && this.startBalance > 0 && (this.s.account?.balance ?? this.startBalance) <= this.startBalance * (1 - rule.panicPct / 100)) {
       return this.stopBot(`Panic stop: the balance fell ${rule.panicPct}% below where it started.`, true);
@@ -790,7 +793,11 @@ export class Engine {
     this.wake = null;
     if (tell && s) {
       const text = `${why} ${s.wins} won, ${s.losses} lost, ${s.pnl >= 0 ? "+" : ""}${s.pnl.toFixed(2)}.`;
-      this.tell("stopped", `Trading bot stopped (${this.s.kind})`, text, true, why.startsWith("Take profit") ? "target" : "stop");
+      const t = this.total(this.s.lanes);
+      this.tell("stopped", `Trading bot stopped (${this.s.kind})`, text, true, why.startsWith("Take profit") ? "target" : "stop", {
+        run: { pnl: t.pnl, trades: t.trades, wins: t.wins, losses: t.losses },
+        detail: { balance: this.s.account?.balance, account: this.s.kind },
+      });
     }
     this.onStopped?.(why, s, this.s.kind);
     // Only the market on screen stays live now.
@@ -801,10 +808,10 @@ export class Engine {
   // A notice (phone and laptop in the browser; Telegram too in the cloud). The
   // same notice at most once a minute. `email` also sends an email.
   private told = new Map<string, number>();
-  private tell(key: string, title: string, body: string, email = false, kind: Notice["kind"] = "info", run?: Notice["run"]) {
+  private tell(key: string, title: string, body: string, email = false, kind: Notice["kind"] = "info", extra: { run?: Notice["run"]; detail?: Notice["detail"] } = {}) {
     if (Date.now() - (this.told.get(key) ?? 0) < 60_000) return;
     this.told.set(key, Date.now());
-    this.host.tell({ key, title, body, email, kind, ...(run ? { run } : {}) });
+    this.host.tell({ key, title, body, email, kind, ...(extra.run ? { run: extra.run } : {}), ...(extra.detail ? { detail: extra.detail } : {}) });
   }
 
   private async keepAwake() {
@@ -937,7 +944,9 @@ export class Engine {
     }
     if (d.started) {
       this.log("info", `Entry found${where}: every rule holds. ${style === "hitrun" ? "Trading until it is in profit, then out." : "Trading, and it keeps going until a rule breaks or a stop limit is reached."}`);
-      this.tell(`entered:${key}`, `Bot entered ${name}`, `${st.name}`, false, "enter");
+      this.tell(`entered:${key}`, `Signal found on ${this.nameOf(symbol)}`, `${st.name}`, false, "enter", {
+        detail: { market: this.nameOf(symbol), digits: feed ? feed.digits.slice(-3).join(" - ") : undefined, label: st.name, account: this.s.kind },
+      });
     }
     if (d.fire && waited) {
       if (style === "burst") {
@@ -982,7 +991,10 @@ export class Engine {
     try {
       const row = await this.buy(spec, lane.session.nextStake, "bot", symbol, key, chosen.name);
       this.log("info", `Bot bought ${this.label(row)} for ${row.stake.toFixed(2)} on ${this.nameOf(symbol)}.`);
-      this.tell(`bought:${row.id}`, `Trade placed: ${this.label(row)}`, `${this.nameOf(symbol)} · stake ${row.stake.toFixed(2)}${this.laneLabel(lane) ? ` · ${this.laneLabel(lane)}` : ""}`, false, "bought");
+      this.tell(`bought:${row.id}`, `Trade placed: ${this.label(row)}`, `${this.nameOf(symbol)} · stake ${row.stake.toFixed(2)}${this.laneLabel(lane) ? ` · ${this.laneLabel(lane)}` : ""}`, false, "bought", {
+        run: (() => { const t = this.total(this.s.lanes); return { pnl: t.pnl, trades: t.trades, wins: t.wins, losses: t.losses }; })(),
+        detail: { balance: this.s.account?.balance, label: this.label(row), market: this.nameOf(symbol), stake: row.stake, digits: feed ? feed.digits.slice(-3).join(" - ") : undefined, step: lane.session.lossStreak > 0 && (rule.plan ?? "martingale") === "martingale" && rule.martingale > 1 ? lane.session.lossStreak + 1 : undefined, account: this.s.kind },
+      });
     } catch (e) {
       this.patchLane(key, { inFlight: false });
       const slow = e instanceof DerivError && e.code === "Slow";

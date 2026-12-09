@@ -12,7 +12,9 @@ export type Notice = {
   email?: boolean; // also by email (the big events)
   // Told with a settled trade, worked out AFTER that trade was counted, so the run total is never behind.
   run?: { pnl: number; trades: number; wins: number; losses: number };
-  kind?: "enter" | "leave" | "win" | "loss" | "bought" | "stop" | "signal" | "target" | "warn" | "info";
+  // What Telegram shows about this trade (all optional).
+  detail?: { label?: string; market?: string; stake?: number; digits?: string; step?: number; exit?: string; entry?: string; balance?: number; lossStreak?: number; maxLossStreak?: number; goal?: number; account?: "demo" | "real" };
+  kind?: "enter" | "leave" | "win" | "loss" | "bought" | "stop" | "signal" | "target" | "warn" | "info" | "journal" | "start";
 };
 
 // Thrown when trying again cannot help (a missing token, an ended login).
