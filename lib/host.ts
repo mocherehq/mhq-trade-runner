@@ -10,6 +10,8 @@ export type Notice = {
   title: string;
   body: string;
   email?: boolean; // also by email (the big events)
+  // Told with a settled trade, worked out AFTER that trade was counted, so the run total is never behind.
+  run?: { pnl: number; trades: number; wins: number; losses: number };
   kind?: "enter" | "leave" | "win" | "loss" | "bought" | "stop" | "signal" | "target" | "warn" | "info";
 };
 

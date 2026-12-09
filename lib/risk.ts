@@ -43,6 +43,8 @@ export type Risk = {
   chainOn?: boolean;
   chainIds?: string[];
   chainAfter?: number;
+  // With several markets: "market" (default) = every market keeps its own stakes and recovery and trades at the same time. "run" = ONE stake plan for the whole run, one trade at a time.
+  scope?: "run" | "market";
   chainMode?: "any" | "steps"; // any (default): the first recovery strategy to show an entry trades. steps: one after another.
   trailOn?: boolean; // keep the profit once the target is reached: stop only when it falls back by `trailGive`
   trailGive?: number;

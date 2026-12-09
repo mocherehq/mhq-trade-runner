@@ -575,7 +575,9 @@ export class Engine {
     const mine = this.open.get(c.contract_id)!;
     clearTimeout(mine.watchdog);
     this.open.delete(c.contract_id);
-    const profit = round2(num(c.profit));
+    // Deriv sometimes closes a contract before it fills in `profit`: then it is what came back minus the stake.
+    const hasProfit = c.profit !== undefined && c.profit !== null && c.profit !== "";
+    const profit = round2(hasProfit ? num(c.profit) : c.status === "lost" ? -mine.stake : num(c.sell_price ?? c.payout) - mine.stake);
     const trades = this.s.trades.map((t) =>
       t.id === c.contract_id ? { ...t, profit, entry: c.entry_spot ?? undefined, exit: c.exit_spot ?? undefined } : t
     );
@@ -586,10 +588,21 @@ export class Engine {
     this.log(profit > 0 ? "win" : "loss", `${t ? this.label(t) : "Trade"}${wh ? ` on ${wh}` : ""} ${profit > 0 ? "won" : "lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}.`);
     const lane = mine.by === "bot" ? this.s.lanes.find((l) => l.key === mine.lane) : undefined;
     if (!lane) return;
-    this.tell(`settled:${c.contract_id}`, `Trade ${profit > 0 ? "won" : "lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}`, `${t ? this.label(t) : "Trade"} on ${this.nameOf(mine.symbol)} · stake ${mine.stake.toFixed(2)}`, false, profit > 0 ? "win" : "loss");
     const rule = this.s.runRisk ?? this.s.risk;
     const session = afterTrade(lane.session, rule, mine.stake, profit);
-    this.patchLane(lane.key, { session, inFlight: false, recovering: isRecovering(session, rule) && lane.recovering, ...this.chainStep(lane, session, rule) });
+    const chain = this.chainStep(lane, session, rule);
+    if (this.shared()) {
+      // One stake plan and one recovery for the whole run: every market carries the same session.
+      this.setLanes(this.s.lanes.map((l) => ({ ...l, session, ...chain, ...(l.key === lane.key ? { inFlight: false, recovering: isRecovering(session, rule) && lane.recovering } : {}) })));
+    } else {
+      this.patchLane(lane.key, { session, inFlight: false, recovering: isRecovering(session, rule) && lane.recovering, ...chain });
+    }
+    {
+      // Told only now, after this trade is counted, so the run total in the notice is right.
+      const all = this.total(this.s.lanes);
+      const run = { pnl: all.pnl, trades: all.trades, wins: all.wins, losses: all.losses };
+      this.tell(`settled:${c.contract_id}`, `${profit > 0 ? "Won" : "Lost"} ${profit > 0 ? "+" : ""}${profit.toFixed(2)}`, `${t ? this.label(t) : "Trade"} on ${this.nameOf(mine.symbol)}, stake ${mine.stake.toFixed(2)}`, false, profit > 0 ? "win" : "loss", run);
+    }
     if (rule.panicPct && this.startBalance > 0 && (this.s.account?.balance ?? this.startBalance) <= this.startBalance * (1 - rule.panicPct / 100)) {
       return this.stopBot(`Panic stop: the balance fell ${rule.panicPct}% below where it started.`, true);
     }
@@ -710,8 +723,12 @@ export class Engine {
       ...more,
     });
   }
+  // Several markets share one session unless the trader chose one per market.
+  private shared() {
+    return this.s.lanes.length > 1 && (this.s.runRisk ?? this.s.risk).scope === "run";
+  }
   private total(lanes: Lane[]): Session {
-    const t = totalOf(lanes.map((l) => l.session));
+    const t = totalOf((this.shared() && lanes.length > 1 ? lanes.slice(0, 1) : lanes).map((l) => l.session));
     this.peak = Math.max(this.peak, t.pnl);
     return { ...t, peak: this.peak };
   }
@@ -784,10 +801,10 @@ export class Engine {
   // A notice (phone and laptop in the browser; Telegram too in the cloud). The
   // same notice at most once a minute. `email` also sends an email.
   private told = new Map<string, number>();
-  private tell(key: string, title: string, body: string, email = false, kind: Notice["kind"] = "info") {
+  private tell(key: string, title: string, body: string, email = false, kind: Notice["kind"] = "info", run?: Notice["run"]) {
     if (Date.now() - (this.told.get(key) ?? 0) < 60_000) return;
     this.told.set(key, Date.now());
-    this.host.tell({ key, title, body, email, kind });
+    this.host.tell({ key, title, body, email, kind, ...(run ? { run } : {}) });
   }
 
   private async keepAwake() {
@@ -848,7 +865,8 @@ export class Engine {
     const rule = this.s.runRisk ?? this.s.risk;
     const style = rule.style ?? "flow";
     const seen = { ok: ev.ready, met: ev.met, of: ev.of, since: lane.inFlight ? 0 : lane.since + 1, rest: Math.max(0, lane.rest - 1), drought: ev.ready ? lane.drought : lane.drought + 1 };
-    if (lane.inFlight || lane.lastActed === epoch) return this.patchLane(key, seen);
+    // With one shared plan only one trade is open at a time, so every stake knows the result before it.
+    if (lane.inFlight || lane.lastActed === epoch || (this.shared() && this.s.lanes.some((l) => l.inFlight))) return this.patchLane(key, seen);
     // Outside the trading hours, or paused: watch, but place nothing new.
     if (this.s.paused) return this.patchLane(key, seen);
     const recovering = isRecovering(lane.session, rule);
@@ -890,7 +908,7 @@ export class Engine {
       if (style === "watch") {
         if (edge) {
           this.log("info", `Signal found${where}: every rule holds. (Watch only, so nothing is traded.)`);
-          this.tell(`signal:${key}`, `Signal on ${name}`, `${st.name}: the rules are met right now.`, false, "signal");
+          this.tell(`signal:${key}`, `Signal on ${name}`, `${st.name}`, false, "signal");
         }
         return;
       }
@@ -915,11 +933,11 @@ export class Engine {
     }
     if (d.lost && lane.armed) {
       this.log("info", lane.recovering ? `Back to even${where}. The rules no longer hold, so the bot left the market.` : `The rules no longer hold${where}, so the bot left the market and is waiting again.`);
-      this.tell(`left:${key}`, "The bot left the market", `${name}: the rules no longer hold, so it is waiting for them to come back.`, false, "leave");
+      this.tell(`left:${key}`, "The bot left the market", `${name}: waiting for the rules to hold again`, false, "leave");
     }
     if (d.started) {
       this.log("info", `Entry found${where}: every rule holds. ${style === "hitrun" ? "Trading until it is in profit, then out." : "Trading, and it keeps going until a rule breaks or a stop limit is reached."}`);
-      this.tell(`entered:${key}`, `Bot entered ${name}`, `${st.name}: all rules hold. It is trading now.`, false, "enter");
+      this.tell(`entered:${key}`, `Bot entered ${name}`, `${st.name}`, false, "enter");
     }
     if (d.fire && waited) {
       if (style === "burst") {
