@@ -80,6 +80,7 @@ export type Session = {
 };
 
 export const round2 = (n: number) => Math.round(n * 100) / 100;
+export const MIN_STAKE = 0.35; // the smallest stake Deriv accepts
 
 // Turns "5%" into dollars, using the balance at the moment the bot starts.
 // Everything after that works in dollars.
@@ -87,7 +88,7 @@ export function resolveRisk(r: Risk, balance: number): Risk {
   const dollars = (value: number, unit: Unit) => (unit === "pct" ? round2((balance * value) / 100) : value);
   return {
     ...r,
-    stake: dollars(r.stake, r.stakeUnit),
+    stake: Math.max(MIN_STAKE, dollars(r.stake, r.stakeUnit)), // Deriv takes nothing below 0.35
     takeProfit: dollars(r.takeProfit, r.takeProfitUnit),
     stopLoss: dollars(r.stopLoss, r.stopLossUnit),
     stakeUnit: "usd", takeProfitUnit: "usd", stopLossUnit: "usd",
