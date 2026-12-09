@@ -1,7 +1,7 @@
 import { digitStats, lastDigit } from "./digits";
 import { afterTrade, isRecovering, laneReason, limitReason, newSession, resolveRisk, riskProblem, round2, totalOf, type Risk, type Session } from "./risk";
 import {
-  chainStrategy, decide, effective, evaluate, library, newWatch, toCustom,
+  chainStrategy, contractFor, decide, effective, evaluate, library, makeLib, newWatch, toCustom,
   type ContractSpec, type Custom, type Override, type Watch,
 } from "./strategies";
 import { DerivError, DerivSocket, type Link, type Msg } from "./socket";
@@ -16,6 +16,7 @@ export type Market = { symbol: string; name: string };
 export type Trade = {
   id: number; at: number; symbol: string; type: string; barrier?: number; ticks: number;
   stake: number; payout: number; profit: number | null; entry?: string; exit?: string; by: "bot" | "you"; kind: Kind;
+  strategy?: string; // the name of the strategy that placed it (bot trades)
 };
 export type Line = { at: number; tone: "info" | "win" | "loss" | "warn"; text: string };
 export type Mode = "idle" | "waiting" | "trading";
@@ -164,9 +165,27 @@ export class Engine {
 
   // ---- saved between visits (this browser only)
   private load() {
+    const raw = this.host.load();
+    if (raw) this.applySaved(raw);
+  }
+
+  // Strategies and settings kept on the account, for a device that has none of its own yet.
+  // Only used when nothing is saved here, so it never overwrites this device's own work.
+  restoreFromAccount(profile: unknown): boolean {
+    const p = (profile && typeof profile === "object" ? profile : {}) as { custom?: unknown[]; overrides?: Record<string, unknown> };
+    const empty = !this.s.strategyId && !this.s.custom.length && !Object.keys(this.s.overrides).length;
+    const has = (Array.isArray(p.custom) && p.custom.length > 0) || Object.keys(p.overrides ?? {}).length > 0;
+    if (!empty || !has) return false;
+    const keep = { trades: this.s.trades, journal: this.s.journal };
+    this.applySaved(JSON.stringify({ ...p, ...keep }));
+    this.s = { ...this.s, watch: newWatch() };
+    this.set({});
+    this.save();
+    return true;
+  }
+
+  private applySaved(raw: string) {
     try {
-      const raw = this.host.load();
-      if (!raw) return;
       const d = JSON.parse(raw) as Partial<Pick<Snapshot, "risk" | "strategyId" | "overrides" | "trades" | "journal" | "symbol" | "custom" | "deleted" | "trash" | "purged" | "botMarkets">>;
       const mine = Array.isArray(d.custom) ? d.custom.filter((c) => c && c.kind === "custom" && typeof c.id === "string") : [];
       const binned = Array.isArray(d.deleted) ? d.deleted.filter((x) => typeof x === "string") : [];
@@ -329,7 +348,7 @@ export class Engine {
     const st = this.strategy();
     for (const m of this.s.markets) {
       const digits = m.symbol === this.s.symbol && this.s.digits.length ? this.s.digits : this.s.scan[m.symbol];
-      if (!digits || !evaluate(st, digits).ready) continue;
+      if (!digits || !evaluate(st, digits, [], this.lib()).ready) continue;
       const key = `${st.id}:${m.symbol}`;
       if (Date.now() - this.host.alertedAt(key) < 30 * 60_000) continue;
       this.host.markAlerted(key);
@@ -497,7 +516,7 @@ export class Engine {
     return this.calls.length < CALL_LIMIT;
   }
 
-  private async buy(spec: ContractSpec, stake: number, by: "bot" | "you", symbol: string = this.s.symbol, laneKey?: string) {
+  private async buy(spec: ContractSpec, stake: number, by: "bot" | "you", symbol: string = this.s.symbol, laneKey?: string, strategy?: string) {
     const sock = this.trade;
     const account = this.s.account;
     if (!sock?.isOpen || !account) throw new DerivError("Your Deriv account is not connected right now.");
@@ -520,7 +539,7 @@ export class Engine {
     });
     const row: Trade = {
       id: b.contract_id, at: Date.now(), symbol, type: spec.type, barrier: spec.barrier, ticks: spec.ticks,
-      stake: num(b.buy_price), payout: num(b.payout), profit: null, by, kind: this.s.kind,
+      stake: num(b.buy_price), payout: num(b.payout), profit: null, by, kind: this.s.kind, ...(strategy ? { strategy: strategy.slice(0, 60) } : {}),
     };
     this.set({ trades: [row, ...this.s.trades].slice(0, MAX_TRADES), account: { ...account, balance: num(b.balance_after) } });
     this.save();
@@ -630,6 +649,7 @@ export class Engine {
     return {};
   }
   // The strategy a market is trading right now.
+  private lib = () => makeLib(this.s.overrides, this.s.custom);
   private laneStrategy(lane: Lane) {
     const r = this.s.runRisk ?? this.s.risk;
     const id = lane.chainIdx >= 0 ? (r.chainMode !== "steps" ? r.chainIds?.[0] : r.chainIds?.[lane.chainIdx]) : undefined;
@@ -823,7 +843,7 @@ export class Engine {
     const feed = this.s.feeds[symbol];
     if (!lane || !feed || lane.stopped) return;
     const st = this.laneStrategy(lane);
-    const ev = evaluate(st, feed.digits, feed.quotes);
+    const ev = evaluate(st, feed.digits, feed.quotes, this.lib());
     this.noteChanges(key, ev.checks);
     const rule = this.s.runRisk ?? this.s.risk;
     const style = rule.style ?? "flow";
@@ -846,7 +866,7 @@ export class Engine {
       for (const id of rule.chainIds ?? []) {
         if (!id) continue;
         const cs = chainStrategy(id, this.s.overrides, this.s.custom);
-        const cev = evaluate(cs, feed.digits, feed.quotes);
+        const cev = evaluate(cs, feed.digits, feed.quotes, this.lib());
         const sig = decide(cs, cev, pool[id]?.watch ?? newWatch(), feed.digits, false, false);
         const always = id.startsWith("rec:");
         if (!pick && sig.fire && (always || !pool[id]?.sig)) pick = id;
@@ -932,7 +952,9 @@ export class Engine {
     if (!lane || lane.stopped) return;
     const symbol = lane.symbol;
     const rule = this.s.runRisk ?? this.s.risk;
-    const base = this.mirrored((via ? chainStrategy(via, this.s.overrides, this.s.custom) : this.laneStrategy(lane)).contract, rule);
+    const feed = this.s.feeds[symbol];
+    const chosen = via ? chainStrategy(via, this.s.overrides, this.s.custom) : this.laneStrategy(lane);
+    const base = this.mirrored(feed ? contractFor(chosen, feed.digits, feed.quotes, this.lib()) : chosen.contract, rule);
     // After a loss, some traders switch to a safer contract until the next win.
     const spec: ContractSpec =
       rule.recoveryOn && lane.session.lossStreak > 0 && rule.recoveryType
@@ -940,7 +962,7 @@ export class Engine {
         : base;
     this.patchLane(key, { inFlight: true, lastActed: epoch, since: 0 });
     try {
-      const row = await this.buy(spec, lane.session.nextStake, "bot", symbol, key);
+      const row = await this.buy(spec, lane.session.nextStake, "bot", symbol, key, chosen.name);
       this.log("info", `Bot bought ${this.label(row)} for ${row.stake.toFixed(2)} on ${this.nameOf(symbol)}.`);
       this.tell(`bought:${row.id}`, `Trade placed: ${this.label(row)}`, `${this.nameOf(symbol)} · stake ${row.stake.toFixed(2)}${this.laneLabel(lane) ? ` · ${this.laneLabel(lane)}` : ""}`, false, "bought");
     } catch (e) {

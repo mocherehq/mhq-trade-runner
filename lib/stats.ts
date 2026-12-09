@@ -6,6 +6,7 @@ import { winChance } from "./digits";
 export type StatTrade = {
   id: string | number; at: number; symbol: string; type: string; barrier: number | null;
   stake: number; payout: number; profit: number; src: "cloud" | "browser"; kind: "demo" | "real"; run?: string;
+  strategy?: string; // which strategy placed it (older trades have none)
 };
 
 export type Filter = {
@@ -14,11 +15,13 @@ export type Filter = {
   period?: "today" | "7d" | "30d" | "90d" | "all";
   symbol?: string; // "" = all
   contract?: string; // "" = all, like "Over 2"
+  strategy?: string; // "" = all
 };
 
 const NAMES: Record<string, string> = { DIGITOVER: "Over", DIGITUNDER: "Under", DIGITEVEN: "Even", DIGITODD: "Odd", DIGITMATCH: "Matches", DIGITDIFF: "Differs", CALL: "Rise", PUT: "Fall" };
 export const contractLabel = (t: { type: string; barrier: number | null }) => `${NAMES[t.type] ?? t.type}${t.barrier !== null && t.barrier !== undefined && !/EVEN|ODD|CALL|PUT/.test(t.type) ? ` ${t.barrier}` : ""}`;
 
+export const NO_STRATEGY = "Not recorded";
 const r2 = (n: number) => Math.round(n * 100) / 100;
 export const nairobiDay = (ms: number) => new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Africa/Nairobi" }).format(new Date(ms));
 const nairobiParts = (ms: number) => {
@@ -34,7 +37,7 @@ export function filterTrades(all: StatTrade[], f: Filter, now = Date.now()): Sta
   return all.filter((t) =>
     (!f.src || f.src === "all" || t.src === f.src) &&
     (!f.kind || f.kind === "all" || t.kind === f.kind) &&
-    t.at >= since && (!f.symbol || t.symbol === f.symbol) && (!f.contract || contractLabel(t) === f.contract)
+    t.at >= since && (!f.symbol || t.symbol === f.symbol) && (!f.contract || contractLabel(t) === f.contract) && (!f.strategy || (t.strategy ?? NO_STRATEGY) === f.strategy)
   );
 }
 
@@ -118,6 +121,7 @@ export function computeStats(input: StatTrade[]) {
   };
   const byMarket = group((x) => x.symbol);
   const byContract = group(contractLabel);
+  const byStrategy = group((x) => x.strategy || NO_STRATEGY);
   const bySource = group((x) => (x.src === "cloud" ? "Cloud" : "This browser"));
   const byAccount = group((x) => (x.kind === "real" ? "Real" : "Demo"));
   const stakeBand = (s: number) => (s < 1 ? "under $1" : s < 2 ? "$1 to $2" : s < 5 ? "$2 to $5" : s < 10 ? "$5 to $10" : s < 25 ? "$10 to $25" : "$25 and over");
@@ -176,7 +180,7 @@ export function computeStats(input: StatTrade[]) {
     avgDay: activeDays ? r2(net / activeDays) : 0, activeDays, spanDays,
     tradesPerDay: activeDays ? r2(n / activeDays) : 0,
     hours, weekdays, heat,
-    byMarket, byContract, bySource, byAccount, byStake, ladder,
+    byMarket, byContract, byStrategy, bySource, byAccount, byStake, ladder,
     avgGapSec: gaps.length ? Math.round(gaps.reduce((s, x) => s + x, 0) / gaps.length) : 0,
     longestGapHours: gaps.length ? r2(Math.max(...gaps) / 3600) : 0,
     fairWinRate: fair,

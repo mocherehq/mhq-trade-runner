@@ -78,12 +78,18 @@ export type Cond =
   | { t: "priceAvg"; k: number; dir: "above" | "below" }
   | { t: "lastStat"; k: number; stat: LastStat; op: Op; value: number } // a number worked out from the last k digits
   | { t: "lastCount"; k: number; test: LastTest; a: number; b: number; op: Op; n: number } // how many of the last k digits pass a test
-  | { t: "lastCompare"; x: number; y: number; op: Op }; // the digit x ticks ago against the digit y ticks ago (0 = latest) // the price is above or below its average of the last k ticks
+  | { t: "lastCompare"; x: number; y: number; op: Op }
+  | { t: "strategy"; id: string }; // another strategy's market rules all hold // the digit x ticks ago against the digit y ticks ago (0 = latest) // the price is above or below its average of the last k ticks
 
 export type CustomEntry = Entry | { kind: "now" };
 
+// "If these hold, trade this": the first branch whose rules hold decides what is traded.
+// A branch with no rules is the "otherwise" branch.
+export type Branch = { groups: Cond[][]; contract: ContractSpec };
+
 export type CustomRule = {
   kind: "custom";
+  branches?: Branch[]; // if any, the bot trades the contract of the first branch that matches
   groups: Cond[][]; // every group must pass; inside a group ANY one condition is enough
   entry: CustomEntry;
   markets: string[]; // empty = the market picked on screen; otherwise trade all of these at once
@@ -300,7 +306,12 @@ export type Evaluation = {
   of: number;
   checks: Check[];
   indicator?: number; // analysis strategies: share of digits that would win
+  contract?: ContractSpec; // a branch matched: trade this instead of the strategy's own contract
 };
+
+// Finds a strategy by id (with the owner's changes applied). Used by strategies that hold other strategies.
+export type Lib = (id: string) => Strategy | undefined;
+const MAX_DEPTH = 3;
 
 const f1 = (n: number) => `${n.toFixed(1)}%`;
 
@@ -318,8 +329,8 @@ export function winShare(c: ContractSpec, s: DigitStats): number {
   }
 }
 
-export function evaluate(strategy: Strategy, digits: readonly number[], quotes: readonly number[] = []): Evaluation {
-  if (strategy.kind === "custom") return evaluateCustom(strategy, digits, quotes);
+export function evaluate(strategy: Strategy, digits: readonly number[], quotes: readonly number[] = [], lib?: Lib, depth = 0): Evaluation {
+  if (strategy.kind === "custom") return evaluateCustom(strategy, digits, quotes, lib, depth);
   if (strategy.kind === "sequence") {
     const last = digits.slice(-strategy.k);
     const have = last.length === strategy.k;
@@ -459,13 +470,20 @@ export function condLabel(c: Cond): string {
     case "priceAvg": return `Price is ${c.dir} its average of the last ${c.k} ticks`;
     case "lastStat": return `${STAT_WORDS[c.stat]} of the last ${c.k} digits is ${OP_SENT[c.op]} ${c.value}`;
     case "lastCount": return `How many of the last ${c.k} digits are ${c.test === "even" || c.test === "odd" ? c.test : c.test === "between" || c.test === "outside" ? `${TEST_SENT[c.test]} ${c.a} and ${c.b}` : `${TEST_SENT[c.test]} ${c.a}`}: ${OP_SENT[c.op]} ${c.n}`;
+    case "strategy": return "Another strategy's rules all hold";
     case "lastCompare": return `Digit ${c.x === 0 ? "now" : `${c.x} tick${c.x > 1 ? "s" : ""} ago`} is ${OP_SENT[c.op]} digit ${c.y === 0 ? "now" : `${c.y} tick${c.y > 1 ? "s" : ""} ago`}`;
   }
 }
 
-function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: readonly number[]): Check {
+function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: readonly number[], lib?: Lib, depth = 0): Check {
   const label = condLabel(c);
   switch (c.t) {
+    case "strategy": {
+      const other = lib?.(c.id);
+      if (!other || depth >= MAX_DEPTH) return { label: "Another strategy's rules all hold", ok: false, value: "not found" };
+      const ev = evaluate(other, digits, quotes, lib, depth + 1);
+      return { label: `Rules of "${other.name}" all hold`, ok: ev.ready, value: `${ev.met} of ${ev.of}` };
+    }
     case "digitPct": return { label, ok: OPS[c.op](s.pct[c.digit] ?? 0, c.value), value: f1(s.pct[c.digit] ?? 0) };
     case "greenIn": return { label, ok: s.green >= c.lo && s.green <= c.hi, value: `on ${s.green}` };
     case "redIn": return { label, ok: s.red >= c.lo && s.red <= c.hi, value: `on ${s.red}` };
@@ -598,25 +616,50 @@ function checkCond(c: Cond, s: DigitStats, digits: readonly number[], quotes: re
   }
 }
 
-const needsStats = (c: Cond) => !["last", "trend", "pattern", "lastIs", "since", "count", "recent", "priceChange", "priceAvg", "lastStat", "lastCount", "lastCompare"].includes(c.t);
+const needsStats = (c: Cond) => !["strategy", "last", "trend", "pattern", "lastIs", "since", "count", "recent", "priceChange", "priceAvg", "lastStat", "lastCount", "lastCompare"].includes(c.t);
 
-export function evaluateCustom(st: Custom, digits: readonly number[], quotes: readonly number[] = []): Evaluation {
-  const s = digitStats(digits);
+function runGroups(groups: Cond[][], s: DigitStats, digits: readonly number[], quotes: readonly number[], lib?: Lib, depth = 0): Check[] {
   const checks: Check[] = [];
-  for (const group of st.groups) {
+  for (const group of groups) {
     if (!group.length) continue;
     if (group.some(needsStats) && s.total < 100) {
       checks.push({ label: "Enough ticks to measure (100 or more)", ok: false, value: `${s.total}` });
       continue;
     }
-    const each = group.map((c) => checkCond(c, s, digits, quotes));
+    const each = group.map((c) => checkCond(c, s, digits, quotes, lib, depth));
     if (each.length === 1) checks.push(each[0]);
     else checks.push({ label: `Any one of: ${each.map((e) => e.label).join("  or  ")}`, ok: each.some((e) => e.ok), value: `${each.filter((e) => e.ok).length} of ${each.length}` });
   }
-  const met = checks.filter((c) => c.ok).length;
-  const indicator = s.total >= 100 ? winShare(st.contract, s) : undefined;
-  return { ready: met === checks.length, met, of: Math.max(1, checks.length), checks, indicator };
+  return checks;
 }
+
+export const branchLabel = (b: Branch) =>
+  `${b.groups.some((g) => g.length) ? `If ${b.groups.filter((g) => g.length).map((g) => g.map(condLabel).join(" or ")).join(" and ")}` : "Otherwise"}, trade ${recoveryName(b.contract)}`;
+
+export function evaluateCustom(st: Custom, digits: readonly number[], quotes: readonly number[] = [], lib?: Lib, depth = 0): Evaluation {
+  const s = digitStats(digits);
+  const checks = runGroups(st.groups, s, digits, quotes, lib, depth);
+  let contract: ContractSpec | undefined;
+  const branches = st.branches ?? [];
+  if (branches.length) {
+    const hit = branches.findIndex((b) => runGroups(b.groups, s, digits, quotes, lib, depth).every((c) => c.ok));
+    contract = hit >= 0 ? branches[hit].contract : undefined;
+    checks.push({ label: "One of the \"if\" rules holds", ok: hit >= 0, value: hit >= 0 ? branchLabel(branches[hit]) : `none of ${branches.length} yet` });
+  }
+  const met = checks.filter((c) => c.ok).length;
+  const indicator = s.total >= 100 ? winShare(contract ?? st.contract, s) : undefined;
+  return { ready: met === checks.length, met, of: Math.max(1, checks.length), checks, indicator, contract };
+}
+
+// What this strategy would trade right now (a branch's contract, or its own).
+export const contractFor = (st: Strategy, digits: readonly number[], quotes: readonly number[], lib?: Lib): ContractSpec =>
+  st.kind === "custom" && st.branches?.length ? (evaluate(st, digits, quotes, lib).contract ?? st.contract) : st.contract;
+
+// Looks strategies up by id, with the owner's changes applied.
+export const makeLib = (overrides: Record<string, Override>, mine: readonly Custom[]): Lib => (id) => {
+  const base = mine.find((c) => c.id === id) ?? strategyById(id);
+  return base ? applyOverride(base, overrides[id]) : undefined;
+};
 
 // A copy of any strategy as one the owner can edit freely.
 export function toCustom(st: Strategy, id: string): Custom {
@@ -672,6 +715,7 @@ export const newCond = (t: Cond["t"]): Cond => {
     case "lastStat": return { t, k: 3, stat: "avg", op: "<=", value: 5 };
     case "lastCount": return { t, k: 5, test: "gte", a: 5, b: 9, op: ">=", n: 3 };
     case "lastCompare": return { t, x: 0, y: 1, op: ">=" };
+    case "strategy": return { t, id: "" };
   }
 };
 
@@ -702,6 +746,7 @@ export const COND_NAMES: Record<Cond["t"], string> = {
   lastStat: "A number from the last few digits (sum, average, highest…)",
   lastCount: "How many of the last few digits pass a test",
   lastCompare: "One recent digit against another",
+  strategy: "Another of my strategies (its rules all hold)",
 };
 
 export const emptyCustom = (id: string): Custom => ({
