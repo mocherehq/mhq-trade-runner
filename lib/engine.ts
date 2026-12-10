@@ -92,7 +92,6 @@ export class Engine {
   private open = new Map<number, { stake: number; by: "bot" | "you"; symbol: string; lane?: string; at: number; watchdog: ReturnType<typeof setTimeout> }>();
   private calls: number[] = [];
   private lastTickAt = 0;
-  private lastActedTick = 0;
   private wake: { release: () => Promise<void> } | null = null;
   private scanTimer: ReturnType<typeof setInterval> | null = null;
   private dead = false;
@@ -705,13 +704,6 @@ export class Engine {
       for (const symbol of own.length ? own : this.s.botMarkets.filter((x) => known.has(x))) if (!out.some((o) => o.sid === sid && o.symbol === symbol)) out.push({ sid, symbol });
     }
     return out;
-  }
-  // The markets the bot will trade: the strategy's own list, or the ones chosen on screen.
-  private botSymbols(): string[] {
-    const st = this.strategy();
-    const known = new Set(this.s.markets.map((m) => m.symbol));
-    const own = st.kind === "custom" ? st.markets.filter((x) => known.has(x)) : [];
-    return own.length ? own : this.s.botMarkets.filter((x) => known.has(x));
   }
 
   // Recomputes the totals from the markets' own numbers.
